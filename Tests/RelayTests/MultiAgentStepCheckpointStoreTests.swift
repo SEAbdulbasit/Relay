@@ -4,6 +4,55 @@ import Testing
 @testable import RelayJournal
 
 @MainActor @Suite(.serialized) struct MultiAgentStepCheckpointStoreTests {
+    @Test func restrictedNativeScopeKeepsSameProcessRecoveryWithoutPersistingAnUnrestrictedPlan() async throws {
+        let rig = try await Rig(fault: .beforeCommit, durable: true)
+        defer { rig.removeOwnedFiles() }
+        rig.store.draft = rig.goal
+        _ = try #require(rig.store.send(nativeReadRestrictions: []))
+        await rig.store.waitForConversationTaskToSettle()
+        #expect(rig.store.phase == .failed && rig.executors == 1)
+        let archive = MultiAgentCheckpointArchive(url: rig.root.appendingPathComponent("state.json").appendingPathExtension("steps-v1.json"))
+        #expect(archive.entry(for: rig.store.activeThreadID) == nil)
+        try await rig.store.retryConversationStorage()
+        rig.resuming = true
+        rig.store.resume()
+        await rig.store.waitForConversationTaskToSettle()
+        #expect(rig.store.phase == .idle && rig.executors == 1 && rig.reads == 1)
+        #expect(rig.writtenPaths == [rig.output.path])
+        try await rig.history.close()
+    }
+
+    @Test func relaunchContinueRestoresSchedulingWithFreshReadWithoutReplayingTheWrite() async throws {
+        let rig = try await Rig(fault: .beforeCommit, durable: true)
+        defer { rig.removeOwnedFiles() }
+        rig.store.draft = rig.goal
+        _ = try #require(rig.store.send())
+        await rig.store.waitForConversationTaskToSettle()
+        #expect(rig.store.phase == .failed && rig.executors == 1 && rig.reads == 0)
+        try await rig.store.retryConversationStorage()
+        try await rig.history.close()
+
+        let recoveredHistory = AssistantConversationHistory(stateURL: rig.root.appendingPathComponent("state.json"))
+        let recovered = AssistantStore(persistenceURL: rig.root.appendingPathComponent("state.json"),
+            complete: { input, tools, _ in try await rig.reply(input, tools: tools) },
+            conversationHistory: recoveredHistory,
+            execute: { call in try await rig.action(call) },
+            executeFileRead: { call, scope in try await rig.action(call, fileReadScope: scope) },
+            multiAgent: true)
+        await recovered.waitForConversationTaskToSettle()
+        #expect(rig.planners == 1 && rig.executors == 1 && rig.reads == 0, "Relaunch never starts a model or replays an action")
+        #expect(recovered.canResumeCurrentTask)
+        rig.resuming = true
+        recovered.resume()
+        await recovered.waitForConversationTaskToSettle()
+        #expect(recovered.phase == .idle)
+        #expect(rig.planners == 1 && rig.executors == 1 && rig.reads == 1)
+        #expect(rig.resumeRoles == ["critic-read", "critic-verdict", "synthesis"])
+        #expect(rig.writtenPaths == [rig.output.path])
+        #expect(try Data(contentsOf: rig.output) == rig.expected)
+        try await recoveredHistory.close()
+    }
+
     @Test(arguments: [JournalFault.beforeCommit, .afterCommit])
     func realSQLiteRepairThenContinueReadsPendingStepWithoutAnotherPlannerOrExecutor(_ fault: JournalFault) async throws {
         let rig = try await Rig(fault: fault)
@@ -157,6 +206,7 @@ import Testing
         let history: AssistantConversationHistory
         let journal: ConversationJournal
         let fault: JournalFault?
+        let durable: Bool
         private let fileTools = MacTools()
         private let extractionWorker = FileExtractionWorker(extractionTimeout: .seconds(5), validationTimeout: .seconds(5))
         let expected = Data("OWNED_EXACT_cafe\u{301}_🌍\n".utf8)
@@ -174,17 +224,18 @@ import Testing
         private var executorContinuation: CheckedContinuation<Void, Never>?
         private var writeContinuation: CheckedContinuation<Void, Never>?
 
-        init(fault: JournalFault?) async throws {
+        init(fault: JournalFault?, durable: Bool = false) async throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent("relay-step-continuity-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             output = root.appendingPathComponent("one.txt"); second = root.appendingPathComponent("two.txt"); third = root.appendingPathComponent("three.txt")
             history = AssistantConversationHistory(stateURL: root.appendingPathComponent("state.json"))
             journal = try await history.journalForTesting()
             self.fault = fault
+            self.durable = durable
         }
 
         lazy var store: AssistantStore = {
-            let value = AssistantStore(persistenceURL: nil, complete: { [weak self] input, tools, _ in
+            let value = AssistantStore(persistenceURL: durable ? root.appendingPathComponent("state.json") : nil, complete: { [weak self] input, tools, _ in
                 guard let self else { throw CancellationError() }
                 return try await self.reply(input, tools: tools)
             }, conversationHistory: history, continuationProofWorker: SelectedFileProofWorker(), execute: { [weak self] call in

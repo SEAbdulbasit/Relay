@@ -115,6 +115,9 @@ nonisolated enum LocalInferenceFailure: LocalizedError, Equatable {
     private let customResponses: CustomResponsesClient
     private let claude: ClaudeCLIClient
     private let codex: CodexCLIClient
+    let actionModel: ActionModelPreferences
+    private let actionModelClient: LocalModelClient
+    private let fastActions: FastActionModelRouter
     private let lease: LocalInferenceLease
     private let visionProbeFactory: @MainActor () throws -> LMStudioVisionProbe
     private var revision: UInt64 = 0
@@ -123,14 +126,20 @@ nonisolated enum LocalInferenceFailure: LocalizedError, Equatable {
     private var usedOpenRouter = false
     private var usedCustomResponses = false
     private var activeLeaseTokens: Set<UUID> = []
+    private var pendingActionCheck: UUID?
 
     init(embedded: LocalModelClient = LocalModelClient(), server: LMStudioClient = LMStudioClient(),
          openRouter: OpenRouterClient = OpenRouterClient(), customResponses: CustomResponsesClient = CustomResponsesClient(),
          claude: ClaudeCLIClient = ClaudeCLIClient(), codex: CodexCLIClient = CodexCLIClient(),
+         actionModel: ActionModelPreferences? = nil, actionModelClient: LocalModelClient = LocalModelClient(),
          lease: LocalInferenceLease = LocalInferenceLease(),
          visionProbeFactory: @escaping @MainActor () throws -> LMStudioVisionProbe = { try LMStudioVisionProbe.make() }) {
         self.embedded = embedded; self.server = server; self.openRouter = openRouter
         self.customResponses = customResponses; self.claude = claude; self.codex = codex
+        let specialist = actionModel ?? ActionModelPreferences()
+        self.actionModel = specialist
+        self.actionModelClient = actionModelClient
+        self.fastActions = FastActionModelRouter(preferences: specialist, embedded: actionModelClient)
         self.lease = lease; self.visionProbeFactory = visionProbeFactory
     }
     var isLoaded: Bool { embedded.isLoaded }
@@ -141,6 +150,7 @@ nonisolated enum LocalInferenceFailure: LocalizedError, Equatable {
             customResponses: customResponses,
             claude: claude,
             codex: codex,
+            actionModel: actionModel,
             lease: lease,
             visionProbeFactory: visionProbeFactory
         )
@@ -168,6 +178,7 @@ nonisolated enum LocalInferenceFailure: LocalizedError, Equatable {
             lease.markSettling(token)
         }
         embedded.invalidateConversation()
+        fastActions.invalidate()
         server.invalidate()
         claude.invalidate()
         codex.invalidate()
@@ -189,13 +200,102 @@ nonisolated enum LocalInferenceFailure: LocalizedError, Equatable {
         invalidateConversation(); selected = nil
         if configuration.backend != .liteRTLM { embedded.unload() }
     }
-    func unload() { invalidateConversation(); selected = nil; embedded.unload() }
+    func unload() { invalidateConversation(); selected = nil; embedded.unload(); fastActions.unload() }
     func drain() async {
         await invalidation?.value; await lease.drain()
         await server.drain()
         if usedOpenRouter { await openRouter.drain() }
         if usedCustomResponses { await customResponses.drain() }
         await claude.drain()
+        await fastActions.drain()
+    }
+
+    var lastPlanningRoute: String? { fastActions.lastRoute }
+
+    func cancelActionModelCheck() {
+        pendingActionCheck = nil
+        fastActions.unload()
+        actionModel.cancelCheck()
+    }
+
+    func unloadActionModel() {
+        pendingActionCheck = nil
+        fastActions.unload()
+        actionModel.cancelCheck()
+    }
+
+    func checkActionModel() async throws {
+        guard pendingActionCheck == nil else { throw LocalInferenceFailure.busy }
+        let request = UUID()
+        let selection = actionModel.revision
+        let expected = revision
+        pendingActionCheck = request
+        defer { if pendingActionCheck == request { pendingActionCheck = nil } }
+        try await withTrackedLease {
+            await invalidation?.value
+            try Task.checkCancellation()
+            guard pendingActionCheck == request, selection == actionModel.revision,
+                  revision == expected, revision < .max else { throw CancellationError() }
+            try await fastActions.check()
+            try Task.checkCancellation()
+            guard revision == expected else { throw CancellationError() }
+        }
+    }
+
+    /// The legacy hosted workspace still owns its source projection and history.
+    /// This seam allows the same local specialist without requiring a configured
+    /// embedded primary model or transferring hosted account credentials.
+    func proposeLocalAction(messages: [ModelMessage], tools: [ToolDefinition], primary: ModelConfiguration,
+                            sourceAuthorization: (@MainActor @Sendable () async throws -> Void)?) async throws -> ModelReply? {
+        try await withTrackedLease {
+            let expected = revision
+            await invalidation?.value
+            let authorize: @MainActor @Sendable () async throws -> Void = { [weak self] in
+                try Task.checkCancellation()
+                guard let self, self.revision == expected else { throw CancellationError() }
+                try await sourceAuthorization?()
+                try Task.checkCancellation()
+                guard self.revision == expected else { throw CancellationError() }
+            }
+            return try await fastActions.propose(messages: messages, tools: tools, primary: primary, authorize: authorize)
+        }
+    }
+
+    /// Two app-classified read proposals may use distinct model runtimes inside
+    /// one ordinary inference lease. Nothing leaves this method until both
+    /// physical requests settle and the coordinator validates the complete pair.
+    func proposeIndependentActions(plan: IndependentActionPlan, system: ModelMessage,
+                                   configuration: ModelConfiguration,
+                                   sourceAuthorization: (@MainActor @Sendable () async throws -> Void)? = nil) async throws -> ModelReply? {
+        fastActions.clearRoute()
+        // CLI clients own continuity handles even for a fresh ephemeral turn.
+        // Keep those session semantics on their existing sequential path.
+        guard plan.lanes.count == 2, configuration.inferenceIdentity != nil,
+              [.liteRTLM, .lmStudio, .openRouter, .customResponses].contains(configuration.backend),
+              actionModel.readyModel != nil else { return nil }
+        return try await withPrepared(configuration) {
+            guard let selection = fastActions.independentSelection(primary: configuration),
+                  configuration.backend != .liteRTLM || selection.configuration.backend != .liteRTLM
+                    || embedded !== actionModelClient else { return nil }
+            let validate = asyncAuthorization(configuration, source: sourceAuthorization)
+            let authorize: @MainActor @Sendable () async throws -> Void = {
+                try selection.validate()
+                try await validate()
+                try selection.validate()
+            }
+            try await authorize()
+            let primary = plan.lanes[0], specialist = plan.lanes[1]
+            let reply = try await IndependentActionProposalCoordinator.propose(plan: plan, primary: { [self] in
+                try await completeWorkspace(messages: primary.messages(system: system), tools: primary.tools,
+                                            configuration: configuration, authorize: authorize)
+            }, specialist: { [self] in
+                try await fastActions.proposeIndependent(messages: specialist.messages(system: system), tools: specialist.tools,
+                                                         selection: selection, authorize: authorize)
+            }, authorize: authorize)
+            try await authorize()
+            if reply != nil { fastActions.recordIndependentRoute(configuration: selection.configuration) }
+            return reply
+        }
     }
 
     private func prepare(_ configuration: ModelConfiguration) async throws -> (UInt64, LocalInferenceIdentity) {
@@ -271,22 +371,33 @@ nonisolated enum LocalInferenceFailure: LocalizedError, Equatable {
         try await withPrepared(configuration) {
             let validate = asyncAuthorization(configuration, source: sourceAuthorization)
             try await validate()
-            switch configuration.backend {
-            case .liteRTLM: return try await embedded.complete(messages: messages, tools: tools, configuration: configuration, sourceAuthorization: validate)
-            case .lmStudio:
-                guard let selection = configuration.lmStudio?.selection else { throw LocalInferenceFailure.unconfigured }
-                return try await server.complete(messages: messages, tools: tools, selection: selection, sourceAuthorization: validate)
-            case .openRouter:
-                guard let choice = configuration.openRouter else { throw LocalInferenceFailure.unconfigured }
-                return try await openRouter.complete(messages: messages, tools: tools, configuration: choice, sourceAuthorization: validate)
-            case .customResponses:
-                guard let choice = configuration.customResponses else { throw LocalInferenceFailure.unconfigured }
-                return try await customResponses.complete(messages: messages, tools: tools, configuration: choice, sourceAuthorization: validate)
-            case .claudeCLI:
-                return try await claude.complete(messages: messages, tools: tools, configuration: configuration.effectiveClaudeCLI, sourceAuthorization: validate)
-            case .codexCLI:
-                return try await codex.complete(messages: messages, tools: tools, configuration: configuration.effectiveCodexCLI, continueSession: false, sourceAuthorization: validate)
+            if let reply = try await fastActions.propose(messages: messages, tools: tools, primary: configuration, authorize: validate) {
+                return reply
             }
+            return try await completeWorkspace(messages: messages, tools: tools, configuration: configuration, authorize: validate)
+        }
+    }
+
+    private func completeWorkspace(messages: [ModelMessage], tools: [ToolDefinition], configuration: ModelConfiguration,
+                                   authorize: @escaping @MainActor @Sendable () async throws -> Void) async throws -> ModelReply {
+        try await authorize()
+        switch configuration.backend {
+        case .liteRTLM:
+            return try await embedded.complete(messages: messages, tools: tools, configuration: configuration, sourceAuthorization: authorize)
+        case .lmStudio:
+            guard let selection = configuration.lmStudio?.selection else { throw LocalInferenceFailure.unconfigured }
+            return try await server.complete(messages: messages, tools: tools, selection: selection, sourceAuthorization: authorize)
+        case .openRouter:
+            guard let choice = configuration.openRouter else { throw LocalInferenceFailure.unconfigured }
+            return try await openRouter.complete(messages: messages, tools: tools, configuration: choice, sourceAuthorization: authorize)
+        case .customResponses:
+            guard let choice = configuration.customResponses else { throw LocalInferenceFailure.unconfigured }
+            return try await customResponses.complete(messages: messages, tools: tools, configuration: choice, sourceAuthorization: authorize)
+        case .claudeCLI:
+            return try await claude.complete(messages: messages, tools: tools, configuration: configuration.effectiveClaudeCLI, sourceAuthorization: authorize)
+        case .codexCLI:
+            return try await codex.complete(messages: messages, tools: tools, configuration: configuration.effectiveCodexCLI,
+                                            continueSession: false, sourceAuthorization: authorize)
         }
     }
     func complete(messages: [ModelMessage], tools: [ToolDefinition], configuration: ModelConfiguration,

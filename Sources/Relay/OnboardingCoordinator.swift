@@ -122,6 +122,7 @@ final class OnboardingCoordinator {
 
     var selectedProvider: OnboardingProviderChoice {
         didSet {
+            if oldValue != selectedProvider { invalidatePrimarySelection() }
             defaults.set(selectedProvider.rawValue, forKey: Self.providerChoiceKey)
         }
     }
@@ -133,7 +134,10 @@ final class OnboardingCoordinator {
     let download: ModelDownload
     let e4bDownload: ModelDownload
     var selectedGemmaVariant: ModelManifest {
-        didSet { defaults.set(selectedGemmaVariant.filename, forKey: Self.gemmaVariantKey) }
+        didSet {
+            if oldValue.filename != selectedGemmaVariant.filename { invalidatePrimarySelection() }
+            defaults.set(selectedGemmaVariant.filename, forKey: Self.gemmaVariantKey)
+        }
     }
     var isPreparingModel = false
     var modelSetupError: String?
@@ -187,11 +191,28 @@ final class OnboardingCoordinator {
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var preparationTask: Task<Void, Never>?
-    @ObservationIgnored private var preparationRevision = 0
+    @ObservationIgnored private var selectionID = UUID()
+    @ObservationIgnored private var preparationID: UUID?
+    @ObservationIgnored private weak var preparationStore: AssistantStore?
+    @ObservationIgnored private var preparationConfiguration: ModelConfiguration?
+    @ObservationIgnored private var preparationWorkspace: ModelConfiguration?
+    @ObservationIgnored private var preparationEpoch: UUID?
+    @ObservationIgnored private var preparationVerification: ModelDownload?
+    @ObservationIgnored private var preparationOwnsLoad = false
+    private struct DownloadActivation {
+        let selectionID: UUID
+        let manifest: ModelManifest
+        let configuration: ModelConfiguration
+        let workspace: ModelConfiguration
+        let epoch: UUID
+    }
+    @ObservationIgnored private var downloadActivation: DownloadActivation?
     @ObservationIgnored private let prepareOverride: ((AssistantStore) async -> Void)?
+    @ObservationIgnored private let verifyOverride: ((ModelDownload) async -> Void)?
 
     init(defaults: UserDefaults = .standard, hardware: MacReadiness = .current(), download: ModelDownload? = nil,
-         e4bDownload: ModelDownload? = nil, prepare: ((AssistantStore) async -> Void)? = nil) {
+         e4bDownload: ModelDownload? = nil, prepare: ((AssistantStore) async -> Void)? = nil,
+         verify: ((ModelDownload) async -> Void)? = nil) {
         self.defaults = defaults
         self.hardware = hardware
         let primaryDownload = download ?? ModelDownload()
@@ -220,6 +241,7 @@ final class OnboardingCoordinator {
             selectedGemmaVariant = recommended
         }
         prepareOverride = prepare
+        verifyOverride = verify
         completed = defaults.bool(forKey: Self.completedKey)
         step = min(4, max(0, defaults.integer(forKey: Self.stepKey)))
         if let raw = defaults.string(forKey: Self.providerChoiceKey),
@@ -241,34 +263,65 @@ final class OnboardingCoordinator {
             || ModelManifest.resolveInstalledURL(for: manifest, in: target.directory) != nil
     }
 
-    func startModelDownload(_ manifest: ModelManifest) {
+    func startModelDownload(_ manifest: ModelManifest, store: AssistantStore) {
+        guard !Task.isCancelled, !isPreparingModel, !store.isPreparingModel, !store.isRunning,
+              !store.actionModel.checking else { return }
         selectedGemmaVariant = manifest
+        // Only this explicit primary download request can activate on completion.
+        // Merely seeing a verified optional package never selects the primary.
+        downloadActivation = DownloadActivation(selectionID: selectionID, manifest: manifest,
+            configuration: store.configuration, workspace: store.workspacePlanningConfiguration,
+            epoch: store.modelPreparationEpoch)
         downloader(for: manifest).start()
     }
 
-    func activateModel(_ manifest: ModelManifest, store: AssistantStore) async {
-        guard !isPreparingModel, !download.isBusy, !e4bDownload.isBusy, !store.isRunning else { return }
-        guard hardware.supported else { modelSetupError = hardware.summary; return }
-        selectedGemmaVariant = manifest
-        modelSetupError = nil
+    func activateDownloadedModelIfCurrent(store: AssistantStore) async {
+        guard !Task.isCancelled, let intent = downloadActivation else { return }
+        guard intent.selectionID == selectionID, intent.manifest.filename == selectedGemmaVariant.filename,
+              selectedProvider == .onDeviceGemma, intent.configuration == store.configuration,
+              intent.workspace == store.workspacePlanningConfiguration,
+              intent.epoch == store.modelPreparationEpoch else {
+            downloadActivation = nil
+            return
+        }
+        // Another shared transfer may settle later; its completion can revisit
+        // this same explicit intent without choosing that other package.
+        guard !download.isBusy, !e4bDownload.isBusy,
+              downloader(for: intent.manifest).hasCurrentVerifiedInstallation else { return }
+        downloadActivation = nil
+        guard !isPreparingModel, !store.isPreparingModel, !store.isRunning,
+              !store.workspaceActionsReady else { return }
+        await activateModel(intent.manifest, store: store)
+    }
 
+    /// Observe external/imported Store choices without cancelling this operation's
+    /// own synchronous commit of its verified package.
+    func workspaceSelectionDidChange(store: AssistantStore) {
+        if let intent = downloadActivation,
+           intent.configuration != store.configuration || intent.workspace != store.workspacePlanningConfiguration
+            || intent.epoch != store.modelPreparationEpoch {
+            downloadActivation = nil
+        }
+        if isPreparingModel,
+           preparationConfiguration != store.configuration || preparationWorkspace != store.workspacePlanningConfiguration
+            || preparationEpoch != store.modelPreparationEpoch {
+            stopPreparation(store: store, message: nil)
+        }
+    }
+
+    func leaveOnboarding(store: AssistantStore) {
+        downloadActivation = nil
+        stopPreparation(store: store, message: nil)
+    }
+
+    func activateModel(_ manifest: ModelManifest, store: AssistantStore) async {
+        guard !Task.isCancelled else { return }
+        guard hardware.supported else { modelSetupError = hardware.summary; return }
+        guard canPrepare(store: store) else { return }
+        selectedGemmaVariant = manifest
+        downloadActivation = nil
         let target = downloader(for: manifest)
-        if !target.hasCurrentVerifiedInstallation {
-            await target.verifyExisting()
-        }
-        guard !Task.isCancelled else {
-            modelSetupError = "Model setup canceled. No model load was started."
-            return
-        }
-        guard let url = target.installedURL else {
-            modelSetupError = target.errorMessage ?? (target.phase == .cancelled ? target.status : "No verified recommended model is available. Download it or import a compatible model.")
-            return
-        }
-        store.configuration.backend = .liteRTLM
-        store.configuration.modelPath = url.path
-        store.configuration.model = manifest.displayName
-        store.saveConfiguration()
-        await loadModel(store: store)
+        await prepare(store: store, catalogs: [target])
     }
 
     func refreshPermissions() {
@@ -320,81 +373,129 @@ final class OnboardingCoordinator {
     }
 
     func useInstalledModel(store: AssistantStore) async {
-        guard !isPreparingModel, !download.isBusy, !e4bDownload.isBusy, !store.isRunning else { return }
+        guard !Task.isCancelled, canPrepare(store: store) else { return }
         guard hardware.supported else { modelSetupError = hardware.summary; return }
-        modelSetupError = nil
-
-        if download.hasCurrentVerifiedInstallation || download.existingFileAvailable {
-            // Reuse this session's verification only while file identity and mtime/ctime match.
-            if !download.hasCurrentVerifiedInstallation { await download.verifyExisting() }
-            guard !Task.isCancelled else { modelSetupError = "Model setup canceled. No model load was started."; return }
-            if let url = download.installedURL {
-                store.configuration.backend = .liteRTLM
-                store.configuration.modelPath = url.path
-                store.saveConfiguration()
-                await loadModel(store: store)
-                return
-            }
-            if !e4bDownload.hasCurrentVerifiedInstallation && !e4bDownload.existingFileAvailable {
-                modelSetupError = download.errorMessage ?? (download.phase == .cancelled ? download.status : "No verified recommended model is available. Download it or import a compatible model.")
-                return
-            }
-        }
-
-        if e4bDownload.hasCurrentVerifiedInstallation || e4bDownload.existingFileAvailable {
-            if !e4bDownload.hasCurrentVerifiedInstallation { await e4bDownload.verifyExisting() }
-            guard !Task.isCancelled else { modelSetupError = "Model setup canceled. No model load was started."; return }
-            if let url = e4bDownload.installedURL {
-                store.configuration.backend = .liteRTLM
-                store.configuration.modelPath = url.path
-                store.configuration.model = e4bDownload.manifest.displayName
-                store.saveConfiguration()
-                await loadModel(store: store)
-                return
-            }
-            modelSetupError = e4bDownload.errorMessage ?? (e4bDownload.phase == .cancelled ? e4bDownload.status : "No verified recommended model is available. Download it or import a compatible model.")
-            return
-        }
-
-        if !download.hasCurrentVerifiedInstallation { await download.verifyExisting() }
-        guard !Task.isCancelled else { modelSetupError = "Model setup canceled. No model load was started."; return }
-        guard let url = download.installedURL else {
-            modelSetupError = download.errorMessage ?? (download.phase == .cancelled ? download.status : "No verified recommended model is available. Download it or import a compatible model.")
-            return
-        }
-        store.configuration.backend = .liteRTLM
-        store.configuration.modelPath = url.path
-        store.saveConfiguration()
-        await loadModel(store: store)
+        let available = [download, e4bDownload].filter { $0.hasCurrentVerifiedInstallation || $0.existingFileAvailable }
+        downloadActivation = nil
+        await prepare(store: store, catalogs: available.isEmpty ? [download] : available)
     }
 
     func loadModel(store: AssistantStore) async {
-        guard !isPreparingModel, !store.isRunning, !download.isBusy, !e4bDownload.isBusy else { return }
+        guard !Task.isCancelled, canPrepare(store: store) else { return }
         guard store.configuration.backend != .liteRTLM || hardware.supported else { modelSetupError = hardware.summary; return }
+        downloadActivation = nil
+        await prepare(store: store, catalogs: nil)
+    }
+
+    private func canPrepare(store: AssistantStore) -> Bool {
+        !isPreparingModel && !store.isPreparingModel && !store.isRunning && !store.actionModel.checking
+            && !store.checkingCodex && !store.checkingClaude && !store.auxiliaryInferenceBusy
+            && !download.isBusy && !e4bDownload.isBusy
+    }
+
+    private func prepare(store: AssistantStore, catalogs: [ModelDownload]?) async {
+        let id = UUID(), selected = selectionID
         isPreparingModel = true
         modelSetupError = nil
-        preparationRevision += 1
-        let expected = preparationRevision
-        let pending = Task {
-            if let prepareOverride { await prepareOverride(store) }
-            else { await store.refreshModels() }
+        preparationID = id; preparationStore = store
+        preparationConfiguration = store.configuration
+        preparationWorkspace = store.workspacePlanningConfiguration
+        preparationEpoch = store.modelPreparationEpoch
+        preparationOwnsLoad = false
+        let pending = Task { @MainActor in
+            defer { self.finishPreparation(id) }
+            do {
+                try self.validatePreparation(id, selection: selected, store: store)
+                if let catalogs {
+                    var verifiedCatalog: ModelDownload?
+                    for catalog in catalogs {
+                        if !catalog.hasCurrentVerifiedInstallation {
+                            self.preparationVerification = catalog
+                            if let verifyOverride { await verifyOverride(catalog) }
+                            else { await catalog.verifyExisting() }
+                            try self.validatePreparation(id, selection: selected, store: store)
+                            self.preparationVerification = nil
+                        }
+                        try self.validatePreparation(id, selection: selected, store: store)
+                        if catalog.hasCurrentVerifiedInstallation { verifiedCatalog = catalog; break }
+                    }
+                    guard let catalog = verifiedCatalog, let url = catalog.installedURL else {
+                        let failed = catalogs.last
+                        throw RelayError.message(failed?.errorMessage ?? failed?.status ?? "No verified model is available.")
+                    }
+                    try self.validatePreparation(id, selection: selected, store: store)
+                    var configuration = store.configuration
+                    configuration.backend = .liteRTLM; configuration.modelPath = url.path
+                    configuration.model = catalog.manifest.displayName
+                    store.selectWorkspaceLocal()
+                    store.configuration = configuration
+                    self.preparationConfiguration = store.configuration
+                    self.preparationWorkspace = store.workspacePlanningConfiguration
+                    self.preparationEpoch = store.modelPreparationEpoch
+                    store.saveConfiguration()
+                }
+                try self.validatePreparation(id, selection: selected, store: store)
+                self.preparationOwnsLoad = true
+                if let prepareOverride { await prepareOverride(store) }
+                else { await store.refreshModels() }
+                try self.validatePreparation(id, selection: selected, store: store)
+                if !store.actionsReady { self.modelSetupError = store.errorMessage ?? store.modelStatus }
+            } catch is CancellationError {
+                // The cancelled or replaced owner cannot publish a late error.
+            } catch {
+                if self.preparationID == id { self.modelSetupError = error.localizedDescription }
+            }
         }
         preparationTask = pending
-        await pending.value
-        guard preparationRevision == expected else { return }
+        await withTaskCancellationHandler { await pending.value } onCancel: {
+            pending.cancel()
+            Task { @MainActor [weak self] in
+                guard let self, self.preparationID == id else { return }
+                self.stopPreparation(store: store, message: "Model setup canceled. No late model activation will be started.")
+            }
+        }
+    }
+
+    private func validatePreparation(_ id: UUID, selection: UUID, store: AssistantStore) throws {
+        try Task.checkCancellation()
+        guard preparationID == id, selectionID == selection,
+              preparationConfiguration == store.configuration,
+              preparationWorkspace == store.workspacePlanningConfiguration,
+              preparationEpoch == store.modelPreparationEpoch,
+              !store.isRunning, !store.actionModel.checking, !store.checkingCodex,
+              !store.checkingClaude else { throw CancellationError() }
+    }
+
+    private func finishPreparation(_ id: UUID) {
+        guard preparationID == id else { return }
         preparationTask = nil
-        isPreparingModel = false
-        if !store.actionsReady { modelSetupError = store.errorMessage ?? store.modelStatus }
+        preparationID = nil; preparationStore = nil
+        preparationConfiguration = nil; preparationWorkspace = nil
+        preparationEpoch = nil
+        preparationVerification = nil; preparationOwnsLoad = false; isPreparingModel = false
+    }
+
+    private func invalidatePrimarySelection() {
+        selectionID = UUID(); downloadActivation = nil
+        if let store = preparationStore { stopPreparation(store: store, message: nil) }
+    }
+
+    private func stopPreparation(store: AssistantStore, message: String?) {
+        guard let id = preparationID, preparationStore === store else { return }
+        let ownsCurrentLoad = preparationOwnsLoad
+            && preparationConfiguration == store.configuration
+            && preparationWorkspace == store.workspacePlanningConfiguration
+            && preparationEpoch == store.modelPreparationEpoch
+        preparationTask?.cancel()
+        preparationVerification?.cancel()
+        finishPreparation(id)
+        if ownsCurrentLoad { store.unloadModel() }
+        modelSetupError = message
     }
 
     func cancelPreparation(store: AssistantStore) {
-        guard isPreparingModel else { return }
-        preparationRevision += 1
-        preparationTask?.cancel()
-        preparationTask = nil
-        store.unloadModel()
-        isPreparingModel = false
-        modelSetupError = "Loading canceled. The model is not ready; you can try again or finish setup later."
+        downloadActivation = nil
+        stopPreparation(store: store, message: "Loading canceled. You can try again or finish setup later.")
     }
 
     @discardableResult

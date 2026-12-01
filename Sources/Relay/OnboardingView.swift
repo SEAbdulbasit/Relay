@@ -2,6 +2,40 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
+/// Setup selection and installation alone do not establish workspace readiness.
+/// Classify the checked workspace package by file identity, including aliases.
+@MainActor
+struct OnboardingPrimaryReadiness {
+    let configuration: ModelConfiguration
+    let checked: Bool
+    let catalogPackages: [ModelConfiguration]
+
+    var activeProvider: OnboardingProviderChoice? {
+        guard checked, configuration.hasConfiguredInferenceModel else { return nil }
+        switch configuration.backend {
+        case .liteRTLM:
+            return catalogPackages.contains(where: { configuration.isSameActionModel(as: $0) })
+                ? .onDeviceGemma : .customLiteRT
+        case .codexCLI: return .chatGPTCodex
+        case .claudeCLI: return .claudeCLI
+        case .openRouter: return .openRouter
+        case .lmStudio: return .lmStudio
+        case .customResponses: return nil
+        }
+    }
+
+    func isCheckedPackage(_ package: ModelConfiguration) -> Bool {
+        checked && configuration.hasConfiguredInferenceModel && configuration.backend == .liteRTLM
+            && configuration.isSameActionModel(as: package)
+    }
+
+    func accessibilityValue(for provider: OnboardingProviderChoice) -> String {
+        activeProvider == provider
+            ? "Checked and active for workspace actions"
+            : "Not active for workspace actions"
+    }
+}
+
 /// Resumable setup with optional access and an isolated, fictional shortcut lesson.
 struct OnboardingView: View {
     @Bindable var coordinator: OnboardingCoordinator
@@ -26,6 +60,7 @@ struct OnboardingView: View {
     @State private var openRouterKeyDraft = ""
     @State private var openRouterModelDraft = "anthropic/claude-sonnet-4"
     @State private var lmStudioPortDraft = "1234"
+    @State private var actionModelSetup: OnboardingActionModelSetup
 
     // Interactive state for Steps 3, 4, 5
     @State private var selectedPermissionPreview: Int = 0
@@ -43,6 +78,17 @@ struct OnboardingView: View {
         case chatgpt = "ChatGPT"
         case other = "Other AIs"
         var id: String { rawValue }
+    }
+
+    init(coordinator: OnboardingCoordinator, store: AssistantStore) {
+        self.coordinator = coordinator; self.store = store
+        _actionModelSetup = State(initialValue: OnboardingActionModelSetup(
+            preferences: store.actionModel, downloads: [coordinator.download, coordinator.e4bDownload],
+            primary: { store.workspacePlanningConfiguration },
+            canChange: { !store.isRunning && !store.isPreparingModel && !coordinator.isPreparingModel
+                && !store.checkingCodex && !store.checkingClaude && !store.auxiliaryInferenceBusy },
+            check: { await store.checkActionModel() }, cancelCheck: { store.cancelActionModelCheck() },
+            hardware: coordinator.hardware))
     }
 
     // Keep persisted step IDs stable while teaching the shortcut before account setup.
@@ -64,13 +110,13 @@ struct OnboardingView: View {
     private var privacyStep: some View { magicReplyStep(compact: isCompactViewport) }
 
     private var activeBackgroundDownload: ModelDownload? {
-        if coordinator.e4bDownload.isBusy { return coordinator.e4bDownload }
-        if coordinator.download.isBusy { return coordinator.download }
+        if coordinator.e4bDownload.isBusy, !actionModelSetup.ownsDownload(coordinator.e4bDownload.manifest) { return coordinator.e4bDownload }
+        if coordinator.download.isBusy, !actionModelSetup.ownsDownload(coordinator.download.manifest) { return coordinator.download }
         return nil
     }
 
     private var isNavigationBlocked: Bool {
-        coordinator.isPreparingModel || store.isPreparingModel || store.checkingCodex || store.checkingClaude || store.accessibilityCheckRunning
+        coordinator.isPreparingModel || store.isPreparingModel || store.checkingCodex || store.checkingClaude || store.accessibilityCheckRunning || actionModelSetup.isChecking
     }
 
     private var relayEmerald: Color {
@@ -154,21 +200,27 @@ struct OnboardingView: View {
                 screenCaptureGranted = coordinator.screenCaptureGranted
             }
         }
+        .onChange(of: coordinator.step) { old, new in
+            if old == 1, new != 1 { actionModelSetup.leave() }
+        }
+        .onChange(of: store.workspacePlanningConfiguration) { _, _ in
+            coordinator.workspaceSelectionDidChange(store: store)
+            actionModelSetup.primarySelectionDidChange()
+        }
+        .onDisappear { actionModelSetup.leave(); coordinator.leaveOnboarding(store: store) }
         .onChange(of: coordinator.download.installedURL) { _, newURL in
-            guard newURL != nil,
-                  coordinator.selectedProvider == .onDeviceGemma,
-                  !store.actionsReady,
-                  !coordinator.isPreparingModel,
-                  !store.isPreparingModel else { return }
-            Task { await coordinator.activateModel(.gemma4E2B, store: store) }
+            guard newURL != nil else { return }
+            Task { await coordinator.activateDownloadedModelIfCurrent(store: store) }
         }
         .onChange(of: coordinator.e4bDownload.installedURL) { _, newURL in
-            guard newURL != nil,
-                  coordinator.selectedProvider == .onDeviceGemma,
-                  !store.actionsReady,
-                  !coordinator.isPreparingModel,
-                  !store.isPreparingModel else { return }
-            Task { await coordinator.activateModel(.gemma4E4B, store: store) }
+            guard newURL != nil else { return }
+            Task { await coordinator.activateDownloadedModelIfCurrent(store: store) }
+        }
+        .onChange(of: coordinator.download.isBusy) { wasBusy, isBusy in
+            if wasBusy && !isBusy { Task { await coordinator.activateDownloadedModelIfCurrent(store: store) } }
+        }
+        .onChange(of: coordinator.e4bDownload.isBusy) { wasBusy, isBusy in
+            if wasBusy && !isBusy { Task { await coordinator.activateDownloadedModelIfCurrent(store: store) } }
         }
     }
 
@@ -216,7 +268,7 @@ struct OnboardingView: View {
 
                 HStack(spacing: 8) {
                     if coordinator.step != 4 {
-                        Button("Finish later") { coordinator.finish() }
+                        Button("Finish later") { actionModelSetup.leave(); coordinator.finish() }
                             .buttonStyle(RelayGhostButtonStyle())
                             .disabled(activeBackgroundDownload != nil || isNavigationBlocked)
                     }
@@ -272,7 +324,8 @@ struct OnboardingView: View {
         case 0: "Get started"
         case 3: "Continue to AI Engine"
         case 1:
-            activeBackgroundDownload != nil ? "Continue downloading" : (store.workspaceActionsReady ? "Continue" : "Continue without AI")
+            actionModelSetup.isBusy ? (store.workspaceActionsReady ? "Continue with main model" : "Pause setup & continue")
+                : activeBackgroundDownload != nil ? "Continue downloading" : (store.workspaceActionsReady ? "Continue" : "Continue without AI")
         case 2: "Continue to Memory Vault"
         default: activeBackgroundDownload != nil ? "Waiting for download…" : "Launch Relay"
         }
@@ -285,6 +338,7 @@ struct OnboardingView: View {
     }
 
     private func move(to step: Int) {
+        if coordinator.step == 1, step != 1 { actionModelSetup.leave() }
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
             coordinator.step = step
         }
@@ -294,6 +348,7 @@ struct OnboardingView: View {
         if pageIndex < stepOrder.count - 1 {
             move(to: stepOrder[pageIndex + 1])
         } else {
+            actionModelSetup.leave()
             if chosenTask != "Start with an empty workspace" && store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 store.draft = chosenTask
             }
@@ -345,8 +400,10 @@ struct OnboardingView: View {
         .buttonStyle(RelayPrimaryButtonStyle())
         .disabled(!canContinue)
         .keyboardShortcut(.defaultAction)
-        .accessibilityHint(coordinator.step == 4 && activeBackgroundDownload != nil
-            ? "Wait for the download to finish, or cancel it using the download banner." : "")
+        .accessibilityHint(coordinator.step == 1 && actionModelSetup.isBusy
+            ? "Continuing pauses optional action model setup."
+            : coordinator.step == 4 && activeBackgroundDownload != nil
+                ? "Wait for the download to finish, or cancel it using the download banner." : "")
     }
 
     private var telemetryGuaranteesPopover: some View {
@@ -495,7 +552,8 @@ struct OnboardingView: View {
     }
 
     private var footerSummaryText: String {
-        "Selected model route · \(store.workspaceProviderTitle)"
+        if coordinator.step == 1, actionModelSetup.isBusy { return "Continuing pauses optional setup. Main model · \(store.workspaceProviderTitle)" }
+        return "Selected model route · \(store.workspaceProviderTitle)"
     }
 
     // MARK: - Unified Relay Geometric Display Heading
@@ -615,6 +673,12 @@ struct OnboardingView: View {
             providerDetailCard(hasE4B: hasE4B, hasInstalledModel: hasInstalledModel)
                 .frame(maxWidth: 720)
 
+            OnboardingActionModelCard(setup: actionModelSetup, primary: store.workspacePlanningConfiguration,
+                primaryTitle: store.workspacePlanningConfiguration.localModelDisplayName, hardware: coordinator.hardware,
+                externallyBusy: coordinator.isPreparingModel || store.isPreparingModel
+                    || store.checkingCodex || store.checkingClaude || store.isRunning || store.auxiliaryInferenceBusy)
+                .frame(maxWidth: 720)
+
             // Single-line compact local Gemma 4 status bar when viewing a cloud/CLI tab
             if coordinator.selectedProvider != .onDeviceGemma && coordinator.selectedProvider != .customLiteRT {
                 compactOfflineGemmaFallbackBar
@@ -623,21 +687,19 @@ struct OnboardingView: View {
         }
     }
 
+    private var primaryReadiness: OnboardingPrimaryReadiness {
+        OnboardingPrimaryReadiness(
+            configuration: store.workspacePlanningConfiguration,
+            checked: store.workspaceActionsReady,
+            catalogPackages: [
+                ModelConfiguration(modelPath: coordinator.download.destinationURL.path),
+                ModelConfiguration(modelPath: coordinator.e4bDownload.destinationURL.path)
+            ]
+        )
+    }
+
     private func isProviderActive(_ choice: OnboardingProviderChoice) -> Bool {
-        switch choice {
-        case .onDeviceGemma:
-            return coordinator.hasInstalledModel || (store.configuration.backend == .liteRTLM && store.actionsReady)
-        case .chatGPTCodex:
-            return store.workspaceUsesCodex || store.workspaceUsesCodexCLI
-        case .claudeCLI:
-            return store.workspaceUsesClaude
-        case .openRouter:
-            return store.configuration.backend == .openRouter && store.actionsReady
-        case .lmStudio:
-            return store.configuration.backend == .lmStudio && store.actionsReady
-        case .customLiteRT:
-            return store.configuration.backend == .liteRTLM && !store.configuration.modelPath.isEmpty && store.actionsReady
-        }
+        primaryReadiness.activeProvider == choice
     }
 
     private func providerTab(_ choice: OnboardingProviderChoice) -> some View {
@@ -657,17 +719,17 @@ struct OnboardingView: View {
             }
         } label: {
             HStack(spacing: 6) {
-                if isActive {
-                    Circle()
-                        .fill(
-                            relayEmerald
-                        )
-                        .frame(width: 5.5, height: 5.5)
-                }
                 Text(title)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                if isActive {
+                    Label("Checked", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(relayEmerald)
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
             }
             .foregroundStyle(
                 isSelected ? RelayColors.workbenchAccent : RelayColors.textBright
@@ -684,6 +746,7 @@ struct OnboardingView: View {
         }
         .buttonStyle(RelayPressStyle())
         .accessibilityLabel(choice.title)
+        .accessibilityValue(primaryReadiness.accessibilityValue(for: choice))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
@@ -831,8 +894,10 @@ struct OnboardingView: View {
                 Spacer()
 
                 HStack(spacing: 6) {
-                    RelayHealthDot(color: store.actionsReady ? relayEmerald : RelayColors.textMuted)
-                    Text(store.modelStatus)
+                    RelayHealthDot(color: isProviderActive(.openRouter) ? relayEmerald : RelayColors.textMuted)
+                        .accessibilityHidden(true)
+                    Text(isProviderActive(.openRouter) ? "Checked for workspace actions"
+                         : (store.workspacePlanningConfiguration.backend == .openRouter ? store.modelStatus : "Not active for workspace actions"))
                         .font(.relayCaption)
                         .foregroundStyle(RelayColors.textSecondary)
                         .lineLimit(1)
@@ -869,7 +934,7 @@ struct OnboardingView: View {
                 }
                 Spacer()
                 if !selectedID.isEmpty {
-                    RelayBadge(selectedID, icon: "cube.fill", tint: relayEmerald, prominent: store.actionsReady)
+                    RelayBadge(selectedID, icon: "cube.fill", tint: relayEmerald, prominent: isProviderActive(.lmStudio))
                 }
             }
 
@@ -940,8 +1005,10 @@ struct OnboardingView: View {
                 Spacer()
 
                 HStack(spacing: 6) {
-                    RelayHealthDot(color: store.actionsReady ? relayEmerald : RelayColors.textMuted)
-                    Text(store.modelStatus)
+                    RelayHealthDot(color: isProviderActive(.lmStudio) ? relayEmerald : RelayColors.textMuted)
+                        .accessibilityHidden(true)
+                    Text(isProviderActive(.lmStudio) ? "Checked for workspace actions"
+                         : (store.workspacePlanningConfiguration.backend == .lmStudio ? store.modelStatus : "Not active for workspace actions"))
                         .font(.relayCaption)
                         .foregroundStyle(RelayColors.textSecondary)
                         .lineLimit(1)
@@ -958,7 +1025,7 @@ struct OnboardingView: View {
     private var subscriptionConnectionCard: some View {
         let isClaude = coordinator.selectedProvider == .claudeCLI
         let name = isClaude ? "Claude" : "ChatGPT"
-        let isConnected = isClaude ? store.workspaceUsesClaude : (store.workspaceUsesCodex || store.workspaceUsesCodexCLI)
+        let isConnected = isProviderActive(isClaude ? .claudeCLI : .chatGPTCodex)
 
         return VStack(spacing: 14) {
             HStack(alignment: .center) {
@@ -990,7 +1057,7 @@ struct OnboardingView: View {
                     RelayHealthDot(color: isConnected ? relayEmerald : RelayColors.accentAmber)
                     Text(
                         isConnected
-                            ? "Connected"
+                            ? "Checked · active"
                             : (coordinator.isPreparingModel ? "Verifying…" : "Not connected")
                     )
                     .font(.system(size: 12, weight: .semibold))
@@ -1177,7 +1244,8 @@ struct OnboardingView: View {
     }
 
     private func localModelCard(hasE4B: Bool, hasInstalledModel: Bool) -> some View {
-        let embeddedReady = store.configuration.backend == .liteRTLM && store.actionsReady
+        let customReady = isProviderActive(.customLiteRT)
+        let selectedPackageIsChecked = primaryReadiness.isCheckedPackage(store.configuration)
 
         return VStack(alignment: .leading, spacing: 12) {
             if coordinator.selectedProvider == .onDeviceGemma {
@@ -1227,19 +1295,29 @@ struct OnboardingView: View {
                 .fixedSize(horizontal: false, vertical: true)
             } else {
                 HStack(alignment: .center, spacing: 10) {
-                    RelayHealthDot(color: embeddedReady ? relayEmerald : RelayColors.accentBlue)
-                    Text("Custom LiteRT-LM Package (.litertlm)")
+                    RelayHealthDot(color: customReady ? relayEmerald : RelayColors.accentBlue)
+                        .accessibilityHidden(true)
+                    Text("Import a LiteRT-LM package")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(RelayColors.textPrimary)
                     Spacer()
-                    RelayBadge("Local Package", icon: "shippingbox.fill", tint: RelayColors.accentBlue)
+                    if customReady {
+                        RelayBadge("Checked", icon: "checkmark.circle.fill", tint: relayEmerald, prominent: true)
+                            .accessibilityLabel("Checked and active workspace package")
+                    } else {
+                        RelayBadge(".litertlm", icon: "shippingbox.fill", tint: RelayColors.accentBlue)
+                    }
                 }
 
-                Text(
-                    store.configuration.modelPath.isEmpty
-                        ? "Select a compatible .litertlm model package stored on your Mac (Gemma 4, Qwen 3, Qwen 2.5, FunctionGemma). Relay verifies package integrity before activation."
-                        : "Selected package: \(URL(fileURLWithPath: store.configuration.modelPath).lastPathComponent)"
-                )
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Choose a local .litertlm package, then load it to check structured tool calls on this Mac.")
+                    if !store.configuration.modelPath.isEmpty {
+                        Text("Selected package: \(URL(fileURLWithPath: store.configuration.modelPath).lastPathComponent)")
+                        if selectedPackageIsChecked && !customReady {
+                            Text("This is the checked On this Mac package.")
+                        }
+                    }
+                }
                 .font(.system(size: 12.5))
                 .foregroundStyle(RelayColors.textSecondary)
                 .lineSpacing(2.5)
@@ -1250,8 +1328,8 @@ struct OnboardingView: View {
                     }
                     .buttonStyle(RelayPrimaryButtonStyle())
 
-                    if !store.configuration.modelPath.isEmpty && !embeddedReady {
-                        Button(coordinator.isPreparingModel || store.isPreparingModel ? "Loading…" : "Load & Verify") {
+                    if !store.configuration.modelPath.isEmpty && !selectedPackageIsChecked {
+                        Button(coordinator.isPreparingModel || store.isPreparingModel ? "Loading…" : "Load & Check") {
                             loadModel()
                         }
                         .buttonStyle(RelaySecondaryButtonStyle())
@@ -1259,6 +1337,13 @@ struct OnboardingView: View {
                     }
                     Spacer()
                 }
+            }
+
+            if coordinator.isPreparingModel {
+                Button("Cancel primary setup") {
+                    coordinator.cancelPreparation(store: store)
+                }
+                .buttonStyle(RelaySecondaryButtonStyle())
             }
 
             if let error = coordinator.download.errorMessage ?? coordinator.e4bDownload.errorMessage ?? coordinator.modelSetupError ?? store.errorMessage {
@@ -1282,17 +1367,18 @@ struct OnboardingView: View {
         let isInstalled = coordinator.isModelInstalled(manifest)
         let isRecommended = coordinator.recommendedGemmaVariant.filename == manifest.filename
         let isSelectedVariant = coordinator.selectedGemmaVariant.filename == manifest.filename
-        let isActiveInStore = store.configuration.backend == .liteRTLM
-            && store.actionsReady
-            && (store.configuration.modelPath.hasSuffix(manifest.filename) || store.configuration.model == manifest.displayName)
+        let isActiveInStore = primaryReadiness.isCheckedPackage(
+            ModelConfiguration(modelPath: downloader.destinationURL.path)
+        )
         let isHighlighted = isSelectedVariant || isActiveInStore
 
         return VStack(alignment: .leading, spacing: 9) {
             // Header row: fixed alignment across both cards
             HStack(alignment: .center, spacing: 8) {
                 Circle()
-                    .fill(isHighlighted ? relayEmerald : RelayColors.textMuted.opacity(0.4))
+                    .fill(isActiveInStore ? relayEmerald : (isSelectedVariant ? relayIndigo : RelayColors.textMuted.opacity(0.4)))
                     .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(RelayColors.textPrimary)
@@ -1320,7 +1406,8 @@ struct OnboardingView: View {
                     prominent: isRecommended
                 )
                 if isActiveInStore {
-                    RelayBadge("Active", icon: "checkmark.circle.fill", tint: relayEmerald, prominent: true)
+                    RelayBadge("Checked", icon: "checkmark.circle.fill", tint: relayEmerald, prominent: true)
+                        .accessibilityLabel("Checked and active workspace package")
                 } else if isInstalled {
                     RelayBadge("Installed", icon: "arrow.down.circle.fill", tint: relayEmerald)
                 }
@@ -1407,13 +1494,13 @@ struct OnboardingView: View {
                     let downloadTitle = isResumable ? "Resume (\(sizeLabel))" : "Download (\(sizeLabel))"
                     if isHighlighted {
                         Button(downloadTitle) {
-                            coordinator.startModelDownload(manifest)
+                            startPrimaryModelDownload(manifest)
                         }
                         .buttonStyle(RelayPrimaryButtonStyle())
                         .disabled(!coordinator.hardware.supported || coordinator.isPreparingModel || store.isPreparingModel || store.isRunning)
                     } else {
                         Button(downloadTitle) {
-                            coordinator.startModelDownload(manifest)
+                            startPrimaryModelDownload(manifest)
                         }
                         .buttonStyle(RelaySecondaryButtonStyle())
                         .disabled(!coordinator.hardware.supported || coordinator.isPreparingModel || store.isPreparingModel || store.isRunning)
@@ -1475,7 +1562,7 @@ struct OnboardingView: View {
                 }
             } else {
                 Button(e2b.phase == .cancelled || e2b.phase == .failed ? "Resume E2B" : "Download E2B (2.59 GB)") {
-                    coordinator.startModelDownload(.gemma4E2B)
+                    startPrimaryModelDownload(.gemma4E2B)
                 }
                 .buttonStyle(RelaySecondaryButtonStyle())
                 .disabled(!coordinator.hardware.supported)
@@ -2873,6 +2960,11 @@ struct OnboardingView: View {
 
     private func useDownloadedModel() {
         Task { await coordinator.useInstalledModel(store: store) }
+    }
+
+    private func startPrimaryModelDownload(_ manifest: ModelManifest) {
+        actionModelSetup.releaseDownloadOwnershipForPrimary(manifest)
+        coordinator.startModelDownload(manifest, store: store)
     }
 
     private func loadModel() {

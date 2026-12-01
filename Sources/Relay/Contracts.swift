@@ -168,6 +168,8 @@ nonisolated struct PendingReview: Identifiable, Sendable {
         case "create_mail_draft": return "Create this Mail draft?"
         case "send_mail": return "Send this message?"
         case "mcp_read": return "Read from this MCP service?"
+        case "mcp_notion_comment_target": return "Read this Notion comment target?"
+        case "mcp_notion_add_comment": return "Add this Notion comment?"
         default: return "Action approval required"
         }
     }
@@ -178,6 +180,8 @@ nonisolated struct PendingReview: Identifiable, Sendable {
         case "create_mail_draft": return "Create draft"
         case "send_mail": return "Send message"
         case "mcp_read": return "Send this read"
+        case "mcp_notion_comment_target": return "Read account and page"
+        case "mcp_notion_add_comment": return "Add comment once"
         default: return "Approve Action"
         }
     }

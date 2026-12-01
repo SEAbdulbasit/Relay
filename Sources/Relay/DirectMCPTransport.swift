@@ -140,10 +140,11 @@ nonisolated final class DirectMCPTransport: Sendable {
     private let lifetime = MCPTransportLifetime()
     private let completionAudit: (@Sendable (CompletionEvent) -> Void)?
 
-    init(endpoint: DirectMCPEndpoint, completionAudit: (@Sendable (CompletionEvent) -> Void)? = nil) {
+    init(endpoint: DirectMCPEndpoint, completionAudit: (@Sendable (CompletionEvent) -> Void)? = nil,
+         sessionConfiguration: URLSessionConfiguration? = nil) {
         self.endpoint = endpoint
         self.completionAudit = completionAudit
-        let config = URLSessionConfiguration.ephemeral
+        let config = (sessionConfiguration?.copy() as? URLSessionConfiguration) ?? .ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil

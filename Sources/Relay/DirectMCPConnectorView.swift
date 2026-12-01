@@ -386,7 +386,7 @@ import SwiftUI
             Toggle("Allow this connection in tasks", isOn: Binding(
                 get: { connector.taskReadsEnabled }, set: { connector.setTaskReadsEnabled($0) }))
                 .font(RelayPageStyle.caption).disabled(busy || connector.isBusy)
-            Text("Off by default. Enabling shares bounded catalog data with your configured model. Each remote read still needs its exact request review. Writes and automatic retries are unavailable.")
+            Text("Off by default. Enabling shares bounded catalog data with your configured model. Each remote read needs its exact request review. A connected Notion account can also add a plain-text page comment after account and page reads plus a separate review of its exact text. Automatic retries are unavailable.")
                 .font(RelayPageStyle.caption).foregroundStyle(RelayTheme.muted).fixedSize(horizontal: false, vertical: true)
             if !connector.resources.isEmpty {
                 HStack {

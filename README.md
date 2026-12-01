@@ -9,7 +9,10 @@ A native SwiftUI personal assistant with embedded **LiteRT-LM + local Gemma**, a
 - Optional ChatGPT reasoning for workspace and Mac app tasks through an existing Codex CLI sign-in.
 - Desktop-control integration with Vercel Labs' `agent-desktop`, alongside Relay's native Accessibility tools.
 - Explicit file and folder grants, inspectable activity, and checked tool outcomes.
+- Task-specific tool discovery, importable workflow skills, and an optional local action model that can propose a tool call alongside the workspace planner for independent requests.
 - Early alpha: build from source; desktop workflows and hardware support are still being qualified.
+
+[Local model routing, workflow skills, retrieval and recovery](docs/edge-gallery-integration.md) describes the optional CLI-free paths and their verification boundaries. [Model workflow scorecards](docs/model-workflow-benchmarks.md) provides an explicit benchmark runner; unrun reports are not measured results.
 
 ## Demos
 
@@ -56,7 +59,7 @@ cd Relay
 open build/Relay.app
 ```
 
-Open `Package.swift` in Xcode to edit/debug. No cloud account or inference server is required. First build downloads the pinned official LiteRT-LM macOS binary. The 13-file Swift wrapper is vendored verbatim with Apache-2.0 license and exact upstream commit in `Vendor/LiteRTLM/UPSTREAM.md`; this avoids fetching the upstream repository's large model/history objects. The vendored source commit and official binary checksum pin the dependency. A local build is ad-hoc signed; production distribution needs a developer identity, hardened-runtime qualification and notarization.
+Open `Package.swift` in Xcode to edit/debug. No cloud account or inference server is required. First build downloads the pinned official LiteRT-LM macOS binary. The Swift wrapper is vendored with its Apache-2.0 license, exact upstream commit and a documented local manual-streaming fix in `Vendor/LiteRTLM/UPSTREAM.md`; this avoids fetching the upstream repository's large model/history objects. The vendored source commit and official binary checksum pin the dependency. A local build is ad-hoc signed; production distribution needs a developer identity, hardened-runtime qualification and notarization.
 
 ### Desktop-control dependency
 
@@ -77,7 +80,7 @@ The updater downloads official Vercel Labs release archives and verifies their p
 4. Review Accessibility access and optionally run the independent local control fixture. You can skip computer control and add selected files later; no broad disk permission is requested.
 5. Choose a first request. Setup puts it in chat without executing it. You send it when ready. Setup can be dismissed and reopened without deleting conversation history.
 
-Models stay outside the app bundle. The app uses native URLSession for the explicit recommended-model download, validates byte count and SHA-256, and refuses to overwrite an unknown existing model. The development alternative downloads the same pinned public Gemma 4 E2B package using `python3 Scripts/download-gemma.py`, checks the published SHA-256 and records provenance under `~/Library/Application Support/Relay/Models/`. No account, hosted inference or license click-through is required for that public Apache-2.0 artifact. The chat probe checks native tool calls. Image inspection separately checks that the selected package accepts image input. LiteRT-LM's non-streaming API is deliberate: the pinned SDK streaming callback can auto-execute tools despite its flag. Native tools in Relay are schema-only at the SDK layer, and only Relay's executor dispatches actions.
+Models stay outside the app bundle. The app uses native URLSession for the explicit recommended-model download, validates byte count and SHA-256, and refuses to overwrite an unknown existing model. The development alternative downloads the same pinned public Gemma 4 E2B package using `python3 Scripts/download-gemma.py`, checks the published SHA-256 and records provenance under `~/Library/Application Support/Relay/Models/`. No account, hosted inference or license click-through is required for that public Apache-2.0 artifact. The chat probe checks native tool calls. Image inspection separately checks that the selected package accepts image input. An experimental local patch makes LiteRT-LM's streaming callback return complete manual tool proposals without automatic execution. Production inference keeps the non-streaming API while native callback teardown and draining are qualified. Native tools in Relay are schema-only at the SDK layer, and only Relay's executor dispatches actions.
 
 ## Use it
 
@@ -139,6 +142,8 @@ RELAY_LITERT_TEST_MODEL=/absolute/path/test.litertlm swift test
 ```
 
 Tests cover action dispatch after Stop, false model narratives, interrupted-state restore, schema/scope/symlink checks, review invalidation, file/PDF readback and native model-message handling. [Current parity status and remaining gaps](docs/parity-status.md) distinguish implemented paths from runtime qualification. Release targets in `planning/` are future gates, not achieved performance claims.
+
+For the local action model, see the [FunctionGemma and Gemma 4 E2B comparison](docs/functiongemma-specialist-qualification.md). It covers six Relay tools and two ordinary-chat workflows with E4B as the planner.
 
 ## Accessibility interaction checks
 

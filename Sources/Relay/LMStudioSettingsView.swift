@@ -25,12 +25,12 @@ struct LMStudioSettingsView: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("LM Studio Local Server")
+                        Text("Local Model Server")
                             .font(RelayPageStyle.sectionTitle)
                             .foregroundStyle(RelayColors.textPrimary)
                         RelayBadge("OpenAI-Compatible", tint: RelayColors.accentAmethyst, prominent: true)
                     }
-                    Text("Connect to LM Studio running on this Mac. Prompts, tools, and visual attachments remain on your local machine.")
+                    Text("Connect to LM Studio, LiteRT-LM or another compatible server on this Mac. Model inference uses the selected loopback connection.")
                         .font(RelayPageStyle.caption)
                         .foregroundStyle(RelayColors.textSecondary)
                         .lineSpacing(2)
@@ -43,6 +43,16 @@ struct LMStudioSettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Text("Server preset").font(.relayCaptionStrong).foregroundStyle(RelayColors.textSecondary)
+                    Menu("Choose…") {
+                        Button("LM Studio · 1234") { port = "1234"; _ = store.setLMStudioPort(port) }
+                        Button("Google LiteRT-LM · 9379") { port = "9379"; _ = store.setLMStudioPort(port) }
+                        Button("Ollama · 11434") { port = "11434"; _ = store.setLMStudioPort(port) }
+                    }
+                    .accessibilityLabel("Local model server preset")
+                    Spacer()
+                }.disabled(store.isRunning || store.isPreparingModel)
                 HStack(spacing: 12) {
                     Text("Server Host")
                         .font(.relayCaptionStrong)
@@ -69,7 +79,7 @@ struct LMStudioSettingsView: View {
                         .relayTextFieldPrompt("1234", when: port.isEmpty, font: .relayMono)
                         .relayTextField()
                         .frame(width: 96)
-                        .accessibilityLabel("LM Studio local port")
+                        .accessibilityLabel("Local model server port")
                         .onSubmit { store.setLMStudioPort(port) }
 
                     Button("Find models") {
@@ -96,7 +106,7 @@ struct LMStudioSettingsView: View {
                     Spacer()
                 }
 
-                Text("A listed model may still need to be loaded in LM Studio. Choose one, then check that it can plan actions.")
+                Text("Start the server separately and bind it to 127.0.0.1. A listed model may still need loading. Choose one, then check its tool support; protocol compatibility alone does not establish model quality.")
                     .font(RelayPageStyle.caption)
                     .foregroundStyle(RelayColors.textMuted)
                     .fixedSize(horizontal: false, vertical: true)

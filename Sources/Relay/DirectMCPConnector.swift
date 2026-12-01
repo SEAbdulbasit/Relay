@@ -53,13 +53,21 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
     @ObservationIgnored private var taskAccessEpoch = UUID()
     @ObservationIgnored private var connectionID = UUID()
     @ObservationIgnored private var capabilities: [String: JSONValue] = [:]
+    @ObservationIgnored private var curatedNotionTools: [String: DirectMCPTool] = [:]
+    @ObservationIgnored private var notionCommentTargets: [String: NotionCommentTarget] = [:]
+    @ObservationIgnored let actionEffectLedger: MCPActionEffectLedger
     @ObservationIgnored private var catalogLimited = false
     @ObservationIgnored private var attemptedTaskReads = Set<Data>()
     @ObservationIgnored private var retiredTransports: [DirectMCPTransport] = []
+    @ObservationIgnored private let makeTransport: @MainActor (DirectMCPEndpoint) -> DirectMCPTransport
 
-    init(oauthManager: OAuthMCPConnectorManager? = nil) {
+    init(oauthManager: OAuthMCPConnectorManager? = nil,
+         actionLedgerURL: URL? = nil,
+         transportFactory: @escaping @MainActor (DirectMCPEndpoint) -> DirectMCPTransport = { DirectMCPTransport(endpoint: $0) }) {
         let manager = oauthManager ?? OAuthMCPConnectorManager()
         self.oauthManager = manager
+        self.makeTransport = transportFactory
+        self.actionEffectLedger = MCPActionEffectLedger(url: actionLedgerURL)
         manager.onGenerationInvalidated = { [weak self] id, oldGeneration in
             guard let self, let active = self.activeOAuthConnection,
                   active.id == id, active.generation == oldGeneration else { return }
@@ -132,7 +140,7 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
         }
         revision += 1
         let expected = revision
-        let candidate = DirectMCPTransport(endpoint: target)
+        let candidate = makeTransport(target)
         transport = candidate
         isBusy = true
         status = "Connecting and listing available reads…"
@@ -152,6 +160,7 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
             protocolVersion = discovery.wire.version
             resources = catalog.resources
             tools = catalog.tools
+            curatedNotionTools = catalog.curatedNotion
             status = "Listed \(resources.count) resources and \(tools.count) tools labeled read-only."
                 + (catalog.limited ? " Some entries were skipped or exceeded the list limits." : "")
             return nil
@@ -182,6 +191,10 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
         protocolVersion = ""
         resources = []
         tools = []
+        curatedNotionTools.removeAll(); notionCommentTargets.removeAll()
+        // Keep bounded effect digests across reconnects. A changed transport or
+        // newly minted target cannot resend the same uncertain comment in the
+        // same logical task. No credential, account label, or text is retained.
         capabilities = [:]; taskReadsEnabled = false; taskAccessEpoch = UUID()
         attemptedTaskReads.removeAll()
         preview = nil
@@ -299,7 +312,7 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
             throw DirectMCPFailure.authorization
         }
         let refreshedEndpoint = try DirectMCPEndpoint(endpoint.absoluteString, token: refreshedBearer)
-        let refreshedTransport = DirectMCPTransport(endpoint: refreshedEndpoint)
+        let refreshedTransport = makeTransport(refreshedEndpoint)
         previousTransport.invalidate()
         retiredTransports.append(previousTransport)
         Task { [weak self] in
@@ -359,20 +372,54 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
         fileprivate let request: DirectMCPReadPreview
         fileprivate let key: Data
         fileprivate var attempted = false
+        fileprivate let operation: ReviewedOperation
         let reviewText: String
-        private init(lease: TaskLease, request: DirectMCPReadPreview) {
+        private init(lease: TaskLease, request: DirectMCPReadPreview, operation: ReviewedOperation = .read, reviewText: String? = nil) {
             self.lease = lease; self.request = request
+            self.operation = operation
             key = Data(SHA256.hash(data: Data(JSONValue.object(["method": .string(request.methodName),
                 "params": .object(request.params), "headers": .object(request.headers.mapValues(JSONValue.string))]).pretty.utf8)))
-            reviewText = "Send this one read to the selected MCP service?\n\n" + request.endpoint.absoluteString
+            self.reviewText = reviewText ?? "Send this one read to the selected MCP service?\n\n" + request.endpoint.absoluteString
                 + "\n" + request.methodName + " · " + request.target + "\n" + (request.arguments ?? "{}")
                 + "\n\nThe server's labels are untrusted; no account identity is independently verified. Approve only a read you trust. Arguments go to this service and returned data may be shared with your configured model. This approves one request, not writes, retries or goal completion."
         }
         fileprivate static func selected(lease: TaskLease, request: DirectMCPReadPreview) -> PreparedTaskRead { .init(lease: lease, request: request) }
+        fileprivate static func curated(lease: TaskLease, request: DirectMCPReadPreview, operation: ReviewedOperation, reviewText: String) -> PreparedTaskRead {
+            .init(lease: lease, request: request, operation: operation, reviewText: reviewText)
+        }
+    }
+    fileprivate enum ReviewedOperation {
+        case read
+        case notionTarget(pageID: String)
+        case notionComment(target: NotionCommentTarget, text: String)
+    }
+    @MainActor fileprivate final class NotionCommentTarget {
+        let id = "notion-comment-" + UUID().uuidString.lowercased()
+        let lease: TaskLease
+        let pageID: String
+        let principal: CuratedMCPNotionActions.Principal
+        let logicalTaskID: UUID
+        var attempted = false
+        var preparationReceipt: MCPTaskReceipt?
+        init(lease: TaskLease, pageID: String, principal: CuratedMCPNotionActions.Principal, logicalTaskID: UUID) {
+            self.lease = lease; self.pageID = pageID; self.principal = principal; self.logicalTaskID = logicalTaskID
+        }
+    }
+    var taskToolDefinitions: [ToolDefinition] {
+        MainAgentMCPTools.definitions + (hasCuratedNotionConnection ? CuratedMCPNotionActions.definitions : [])
+    }
+    private var hasCuratedNotionConnection: Bool {
+        guard taskReadsEnabled, let active = activeOAuthConnection,
+              let connection = oauthManager.connection(id: active.id), connection.provider == .notion,
+              endpoint == OAuthMCPProvider.notion.defaultEndpoint,
+              connection.endpoint == endpoint,
+              oauthManager.isCurrentGeneration(id: active.id, generation: active.generation) else { return false }
+        return CuratedMCPNotionActions.remoteNames.isSubset(of: Set(curatedNotionTools.keys))
     }
     private var taskCatalogDigest: Data {
         Data(SHA256.hash(data: MainAgentMCPTools.framed(
-            resources.map(\.definitionDigest) + tools.map(\.definitionDigest))))
+            resources.map(\.definitionDigest) + tools.map(\.definitionDigest)
+                + curatedNotionTools.keys.sorted().compactMap { curatedNotionTools[$0]?.definitionDigest })))
     }
     private func taskTargetID(method: DirectMCPWire.Method, target: String, lease: TaskLease) -> String {
         "mcp1-" + SHA256.hash(data: MainAgentMCPTools.framed([Data(lease.connection.uuidString.utf8),
@@ -406,7 +453,7 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
                       self.transport === pinnedTransport else { throw MainAgentMCPTools.Failure.unavailable }
             }
         }
-        var catalog: (resources: [DirectMCPResource], tools: [DirectMCPTool], limited: Bool)
+        var catalog: (resources: [DirectMCPResource], tools: [DirectMCPTool], curatedNotion: [String: DirectMCPTool], limited: Bool)
         do {
             let authorize = makeAuthorize(pinnedTransport: transport)
             catalog = try await list(transport, wire: wire, capabilities: capabilities, sourceAuthorization: authorize)
@@ -441,7 +488,7 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
                 throw failure
             }
         }
-        resources = catalog.resources; tools = catalog.tools; catalogLimited = catalog.limited
+        resources = catalog.resources; tools = catalog.tools; curatedNotionTools = catalog.curatedNotion; catalogLimited = catalog.limited
     }
     func taskCatalog(call: ToolCall, scope: MainAgentMCPTools.Scope, inputProof: ModelInputSourceProof?) async throws -> ToolResult {
         guard !isBusy else { throw MainAgentMCPTools.Failure.unavailable }
@@ -473,6 +520,9 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
     }
     func prepareTaskRead(call: ToolCall, scope: MainAgentMCPTools.Scope,
         inputProof: ModelInputSourceProof?) async throws -> PreparedTaskRead {
+        if [CuratedMCPNotionActions.targetName, CuratedMCPNotionActions.commentName].contains(call.name) {
+            return try await prepareCuratedNotionRequest(call: call, scope: scope, inputProof: inputProof)
+        }
         guard !isBusy else { throw MainAgentMCPTools.Failure.unavailable }
         let (id, raw) = try MainAgentMCPTools.readArguments(call), expected = revision
         isBusy = true; defer { if expected == revision { isBusy = false } }
@@ -535,6 +585,9 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
             // repair cannot create another request with a different provider ID.
             try approval.claim(prepared: prepared, call: call, scope: scope)
             prepared.attempted = true; attemptedTaskReads.insert(key); preview = nil
+            if case .read = prepared.operation {} else {
+                return try await performCuratedNotionRequest(prepared, call: call, scope: scope, authorize: authorize)
+            }
             let reply = try await transport.send(prepared.request.method, wire: wire, parameters: prepared.request.params,
                 parameterHeaders: prepared.request.headers, sourceAuthorization: authorize)
             try await authorize()
@@ -548,6 +601,123 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
             try scope.check(); try prepared.lease.validate()
             if error is CancellationError { throw CancellationError() }
             throw (error as? MainAgentMCPTools.Failure) ?? .unavailable
+        }
+    }
+
+    private func prepareCuratedNotionRequest(call: ToolCall, scope: MainAgentMCPTools.Scope,
+        inputProof: ModelInputSourceProof?) async throws -> PreparedTaskRead {
+        guard !isBusy else { throw MainAgentMCPTools.Failure.unavailable }
+        let expected = revision
+        isBusy = true; defer { if expected == revision { isBusy = false } }
+        try await refreshTaskCatalog(scope: scope, inputProof: inputProof, allowOAuthRefresh: true)
+        guard hasCuratedNotionConnection, let endpoint else { throw MainAgentMCPTools.Failure.unavailable }
+        let lease = try TaskLease(self)
+        let remote: String, arguments: [String: JSONValue], operation: ReviewedOperation, review: String
+        if call.name == CuratedMCPNotionActions.targetName {
+            let pageID = try CuratedMCPNotionActions.pageID(call)
+            remote = "notion-fetch"; arguments = ["id": .string(pageID)]; operation = .notionTarget(pageID: pageID)
+            review = "Read the connected Notion account and this page to prepare a comment?\n\n\(endpoint.absoluteString)\nPage: \(pageID)\n\nThis sends notion-get-self and notion-fetch reads. Returned account/page data may be shared with your configured model. It does not approve a comment."
+        } else {
+            let selected = try CuratedMCPNotionActions.comment(call)
+            guard let target = notionCommentTargets[selected.targetID], !target.attempted,
+                  target.logicalTaskID == scope.run.relation.logicalTaskID else { throw MainAgentMCPTools.Failure.target }
+            try target.lease.validate()
+            remote = "notion-create-comment"
+            arguments = CuratedMCPNotionActions.commentArguments(pageID: target.pageID, text: selected.text)
+            operation = .notionComment(target: target, text: selected.text)
+            review = "Add this one Notion comment?\n\n\(endpoint.absoluteString)\n\(Self.bounded(target.principal.label, limit: 800))\nPage: \(target.pageID)\n\nExact text:\n\(selected.text)\n\nRelay rechecks this account and page, sends this comment once, then reads comments to check the result. An uncertain outcome will not be retried automatically."
+        }
+        guard let tool = curatedNotionTools[remote] else { throw MainAgentMCPTools.Failure.unavailable }
+        let parsed = try Self.parseArguments(JSONValue.object(arguments).pretty, schema: tool.schema)
+        // Require the curated wire shape, rather than adapting a changed server
+        // schema into broader behavior or a different remote operation.
+        let properties = Set(tool.schema["properties"]?.object?.keys.map { $0 } ?? [])
+        guard Set(arguments.keys).isSubset(of: properties) else { throw MainAgentMCPTools.Failure.unavailable }
+        let request = DirectMCPReadPreview(endpoint: endpoint, methodName: DirectMCPWire.Method.call.rawValue,
+            target: remote, arguments: JSONValue.object(parsed).pretty, method: .call,
+            params: ["name": .string(remote), "arguments": .object(parsed)],
+            headers: try DirectMCPArgumentHeader.values(tool.headers, arguments: parsed))
+        let prepared = PreparedTaskRead.curated(lease: lease, request: request, operation: operation, reviewText: review)
+        let key = taskAttemptKey(prepared.key, scope: scope)
+        guard !attemptedTaskReads.contains(key) else { throw MainAgentMCPTools.Failure.replay }
+        try lease.validate(); try scope.check()
+        return prepared
+    }
+
+    private func taskAttemptKey(_ identity: Data, scope: MainAgentMCPTools.Scope) -> Data {
+        Data(SHA256.hash(data: MainAgentMCPTools.framed([Data(scope.run.relation.logicalTaskID.uuidString.utf8), identity])))
+    }
+
+    /// Called only after the Store's sealed review claim, inside its durable
+    /// intent wrapper. No OAuth/session retry occurs around a mutation.
+    private func performCuratedNotionRequest(_ prepared: PreparedTaskRead, call: ToolCall,
+        scope: MainAgentMCPTools.Scope, authorize: @escaping @MainActor @Sendable () async throws -> Void) async throws -> ToolResult {
+        guard hasCuratedNotionConnection else { throw MainAgentMCPTools.Failure.unavailable }
+        func send(_ name: String, _ arguments: [String: JSONValue]) async throws -> [String: JSONValue] {
+            try await authorize()
+            guard self.hasCuratedNotionConnection, let transport = self.transport, let wire = self.wire,
+                  let tool = self.curatedNotionTools[name] else { throw MainAgentMCPTools.Failure.unavailable }
+            _ = try Self.parseArguments(JSONValue.object(arguments).pretty, schema: tool.schema)
+            let result = try await transport.send(.call, wire: wire,
+                parameters: ["name": .string(name), "arguments": .object(arguments)],
+                parameterHeaders: try DirectMCPArgumentHeader.values(tool.headers, arguments: arguments), sourceAuthorization: authorize)
+            try await authorize()
+            guard result.result["isError"] != .bool(true) else { throw DirectMCPFailure.toolError }
+            return result.result
+        }
+        let principal = try CuratedMCPNotionActions.Principal(CuratedMCPNotionActions.object(try await send("notion-get-self", [:])))
+        switch prepared.operation {
+        case .read: throw MainAgentMCPTools.Failure.unavailable
+        case .notionTarget(let pageID):
+            guard notionCommentTargets.count < 64 else { throw MainAgentMCPTools.Failure.limit }
+            let page = try await send("notion-fetch", ["id": .string(pageID)])
+            guard CuratedMCPNotionActions.pageMatches(page, pageID: pageID) else { throw MainAgentMCPTools.Failure.target }
+            let target = NotionCommentTarget(lease: prepared.lease, pageID: pageID, principal: principal,
+                logicalTaskID: scope.run.relation.logicalTaskID)
+            notionCommentTargets[target.id] = target
+            let payload = JSONValue.object(["action_target_id": .string(target.id), "page_id": .string(pageID),
+                "account": .string(Self.bounded(principal.label, limit: 800)), "comment_added": .bool(false),
+                "coverage": .string("The authenticated Notion service returned this account and exact page. The ephemeral target allows proposing one plain-text comment for a separate exact review; it grants no write permission.")])
+            let result = try MCPTaskReceipt.attachActual(ToolResult(summary: payload.pretty,
+                evidence: "Actual reviewed account/page reads from the pinned Notion OAuth connection; no comment sent.", verified: false),
+                call: call, scope: scope, lease: prepared.lease, requestIdentity: prepared.key)
+            target.preparationReceipt = result.mcpTaskReceipt
+            return result
+        case .notionComment(let target, let text):
+            try target.lease.validate()
+            guard target.principal == principal, target.logicalTaskID == scope.run.relation.logicalTaskID,
+                  notionCommentTargets[target.id] === target, !target.attempted else { throw MainAgentMCPTools.Failure.target }
+            let page = try await send("notion-fetch", ["id": .string(target.pageID)])
+            guard CuratedMCPNotionActions.pageMatches(page, pageID: target.pageID) else { throw MainAgentMCPTools.Failure.target }
+            guard let endpoint else { throw MainAgentMCPTools.Failure.unavailable }
+            let effectKey = MCPActionEffectLedger.notionCommentDigest(logicalTaskID: scope.run.relation.logicalTaskID,
+                endpoint: endpoint, principal: principal, pageID: target.pageID, text: text)
+            try await authorize(); try target.lease.validate()
+            // Burn before send, including cancellation or an ambiguous timeout.
+            try actionEffectLedger.reserve(effectKey)
+            target.attempted = true
+            let reply = try await send("notion-create-comment", CuratedMCPNotionActions.commentArguments(pageID: target.pageID, text: text))
+            let commentID = CuratedMCPNotionActions.commentID(reply)
+            var verified = false
+            do {
+                let readback = try await send("notion-get-comments", ["page_id": .string(target.pageID)])
+                if let commentID {
+                    verified = CuratedMCPNotionActions.verifies(readback, id: commentID, pageID: target.pageID, text: text, principal: principal)
+                }
+            } catch {
+                // Sending again cannot repair missing result evidence. Source or
+                // Stop revocation is still checked before publication below.
+                try await authorize()
+            }
+            let payload = JSONValue.object(["comment_request_returned": .bool(true), "comment_verified": .bool(verified),
+                "page_id": .string(target.pageID), "comment_id": commentID.map(JSONValue.string) ?? .null,
+                "retry_allowed": .bool(false), "coverage": .string(verified
+                    ? "A separate current comment read matched the returned ID, exact page, author and complete text."
+                    : "The write returned; a separate read did not prove the complete exact comment. Inspect Notion before proposing any further action. No automatic resend.")])
+            return try MCPTaskReceipt.attachActual(ToolResult(summary: payload.pretty,
+                evidence: verified ? "Independent Notion comment readback matched the exact reviewed comment." : "The comment outcome needs reconciliation; the consumed target cannot send again.", verified: verified),
+                call: call, scope: scope, lease: prepared.lease, requestIdentity: prepared.key,
+                supersedingPreparation: verified ? target.preparationReceipt : nil)
         }
     }
 
@@ -601,9 +771,10 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
 
     private func list(_ transport: DirectMCPTransport, wire: DirectMCPWire, capabilities: [String: JSONValue],
         sourceAuthorization: (@MainActor @Sendable () async throws -> Void)? = nil) async throws
-        -> (resources: [DirectMCPResource], tools: [DirectMCPTool], limited: Bool) {
+        -> (resources: [DirectMCPResource], tools: [DirectMCPTool], curatedNotion: [String: DirectMCPTool], limited: Bool) {
         var resources: [DirectMCPResource] = []
         var tools: [DirectMCPTool] = []
+        var curated: [String: DirectMCPTool] = [:]
         var limited = false
         if capabilities["resources"]?.object != nil {
             let page = try await entries(transport, wire: wire, method: .listResources, key: "resources", sourceAuthorization: sourceAuthorization)
@@ -613,12 +784,18 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
         if capabilities["tools"]?.object != nil {
             let page = try await entries(transport, wire: wire, method: .listTools, key: "tools", sourceAuthorization: sourceAuthorization)
             tools = page.items.compactMap(Self.tool)
+            for item in page.items {
+                if let candidate = Self.curatedNotionTool(item) {
+                    guard curated[candidate.name] == nil else { throw DirectMCPFailure.reply }
+                    curated[candidate.name] = candidate
+                }
+            }
             limited = limited || page.limited || tools.count < page.items.count
         }
         guard Set(resources.map(\.id)).count == resources.count, Set(tools.map(\.id)).count == tools.count else {
             throw DirectMCPFailure.reply
         }
-        return (resources, tools, limited)
+        return (resources, tools, curated, limited)
     }
 
     private func entries(_ transport: DirectMCPTransport, wire: DirectMCPWire, method: DirectMCPWire.Method, key: String,
@@ -653,6 +830,7 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
 
     private static func tool(_ value: JSONValue) -> DirectMCPTool? {
         guard let object = value.object, let name = object["name"]?.string, safeTarget(name, maximum: 256),
+              !CuratedMCPNotionActions.writeRemoteNames.contains(name),
               let schema = object["inputSchema"]?.object, schema["type"]?.string == "object",
               let hints = object["annotations"]?.object, hints["readOnlyHint"] == .bool(true),
               hints["destructiveHint"] != .bool(true),
@@ -660,6 +838,16 @@ nonisolated struct DirectMCPReadPreview: Identifiable, Sendable {
         return DirectMCPTool(name: name, title: label(object["title"] ?? hints["title"], maximum: 220) ?? name,
                              description: label(object["description"], maximum: 600), schema: schema, headers: headers,
                              definitionDigest: Data(SHA256.hash(data: Data(value.pretty.utf8))))
+    }
+    private static func curatedNotionTool(_ value: JSONValue) -> DirectMCPTool? {
+        guard let object = value.object, let name = object["name"]?.string,
+              CuratedMCPNotionActions.remoteNames.contains(name),
+              let schema = object["inputSchema"]?.object, schema["type"] == .string("object"),
+              let headers = try? DirectMCPArgumentHeader.parse(schema) else { return nil }
+        // Selection is a fixed name on the pinned first-party OAuth connection;
+        // server labels do not authorize these requests on other endpoints.
+        return DirectMCPTool(name: name, title: name, description: nil, schema: schema, headers: headers,
+            definitionDigest: Data(SHA256.hash(data: Data(value.pretty.utf8))))
     }
 
     private static func name(_ object: [String: JSONValue]?) -> String {
@@ -799,18 +987,31 @@ nonisolated fileprivate struct DirectMCPArgumentHeader: Sendable {
 /// credentials, Codable reconstruction or caller-supplied success predicate.
 @MainActor final class MCPTaskReceipt {
     let runID: UUID, attemptID: UUID, proposalID: UUID
+    let logicalTaskID: UUID
     let providerID: Data, callDigest: Data, resultDigest: Data
+    let coverageFingerprint: String
     let toolName: String, reportedVerified: Bool
     private let context: MultiAgentContinuation.Context
     private let proof: ModelInputSourceProof
     private var consumed = false
+    private let supersedingPreparation: MCPTaskReceipt?
+    private var supersessionConsumed = false
     private init(result: ToolResult, call: ToolCall, scope: MainAgentMCPTools.Scope,
-                 lease: DirectMCPConnector.TaskLease, requestIdentity: Data) throws {
+                 lease: DirectMCPConnector.TaskLease, requestIdentity: Data,
+                 supersedingPreparation: MCPTaskReceipt?) throws {
         try scope.check(); try lease.validate()
         runID = scope.run.taskID; attemptID = scope.run.attemptID; proposalID = scope.proposalID
+        logicalTaskID = scope.run.relation.logicalTaskID
+        coverageFingerprint = ToolPolicy.fingerprint(call)
         providerID = Data(call.id.utf8); callDigest = MainAgentMCPTools.callDigest(call)
         toolName = call.name; reportedVerified = result.verified
         resultDigest = MainAgentMCPTools.digest(result); context = scope.context
+        if let supersedingPreparation {
+            guard call.name == CuratedMCPNotionActions.commentName, result.verified,
+                  supersedingPreparation.toolName == CuratedMCPNotionActions.targetName,
+                  supersedingPreparation.logicalTaskID == logicalTaskID else { throw MainAgentMCPTools.Failure.unavailable }
+        }
+        self.supersedingPreparation = supersedingPreparation
         // Stable actual source/request/payload/run identity, not a per-turn UUID.
         let identity = ModelInputSourceProof.Identity(owner: lease.connection, sourceID: MainAgentMCPTools.framed([
             Data(runID.uuidString.utf8), Data(context.scopeID.uuidString.utf8), Data(String(context.sourceRevision).utf8),
@@ -824,11 +1025,24 @@ nonisolated fileprivate struct DirectMCPArgumentHeader: Sendable {
     }
     /// File-private call sites are only after actual supported HTTP replies.
     fileprivate static func attachActual(_ result: ToolResult, call: ToolCall,
-        scope: MainAgentMCPTools.Scope, lease: DirectMCPConnector.TaskLease, requestIdentity: Data) throws -> ToolResult {
+        scope: MainAgentMCPTools.Scope, lease: DirectMCPConnector.TaskLease, requestIdentity: Data,
+        supersedingPreparation: MCPTaskReceipt? = nil) throws -> ToolResult {
         guard MainAgentMCPTools.names.contains(call.name), result.artifactPath == nil,
               result.summary.utf8.count <= MainAgentMCPTools.maximumResultBytes else { throw MainAgentMCPTools.Failure.unavailable }
-        var result = result; result.mcpTaskReceipt = try .init(result: result, call: call, scope: scope, lease: lease, requestIdentity: requestIdentity)
+        var result = result; result.mcpTaskReceipt = try .init(result: result, call: call, scope: scope, lease: lease,
+            requestIdentity: requestIdentity, supersedingPreparation: supersedingPreparation)
         return result
+    }
+    /// Coverage-only transfer, never write permission or blanket goal proof.
+    /// Only the actual verified comment producer can attach the exact retained
+    /// preparation receipt belonging to the target it just read back.
+    func consumeSupersededPreparation(call: ToolCall, result: ToolResult, scope: MainAgentMCPTools.Scope) throws -> MCPTaskReceipt? {
+        try scope.check(); try proof.validateFinalMetadata()
+        guard !supersessionConsumed, toolName == CuratedMCPNotionActions.commentName, reportedVerified, result.verified,
+              matches(call: call, result: result, run: scope.run, proposalID: scope.proposalID, context: scope.context),
+              let supersedingPreparation, supersedingPreparation.logicalTaskID == scope.run.relation.logicalTaskID else { return nil }
+        supersessionConsumed = true
+        return supersedingPreparation
     }
     func matches(call: ToolCall, result: ToolResult, run: AssistantConversationHistory.Run,
         proposalID: UUID, context: MultiAgentContinuation.Context? = nil) -> Bool {

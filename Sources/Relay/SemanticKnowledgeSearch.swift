@@ -6,6 +6,19 @@ nonisolated struct SemanticEmbeddingDescriptor: Sendable, Equatable {
     let language: String
     let revision: Int
     let dimension: Int
+    let identity: String
+    let displayName: String
+
+    init(language: String, revision: Int, dimension: Int,
+         identity: String = "apple-sentence", displayName: String = "Apple sentence ranking") {
+        self.language = language; self.revision = revision; self.dimension = dimension
+        self.identity = identity; self.displayName = displayName
+    }
+}
+
+nonisolated enum SemanticEmbeddingConfiguration: Sendable {
+    case apple
+    case localServer(LMStudioSelection)
 }
 
 /// Implementations must load models only in prepare(), never in vector(). Actor isolation
@@ -13,7 +26,15 @@ nonisolated struct SemanticEmbeddingDescriptor: Sendable, Equatable {
 protocol SemanticEmbeddingBackend: Actor {
     func prepare(language: String) async throws -> SemanticEmbeddingDescriptor?
     func vector(for text: String) async throws -> [Double]?
+    func vector(for text: String, sourceAuthorization: (@MainActor @Sendable () throws -> Void)?) async throws -> [Double]?
     func clear() async
+}
+
+extension SemanticEmbeddingBackend {
+    func vector(for text: String, sourceAuthorization: (@MainActor @Sendable () throws -> Void)?) async throws -> [Double]? {
+        try await sourceAuthorization?()
+        return try await vector(for: text)
+    }
 }
 
 nonisolated struct SemanticPreparationResult: Sendable {
@@ -59,23 +80,32 @@ actor SemanticKnowledgeSearch {
     static let maximumSources = 200
     static let maximumDimension = 4_096
     static let preparationProbe = "A short local semantic search preparation check."
+    static let defaultSearchBudget: Duration = .seconds(30)
+    private enum Failure: Error { case searchBudgetExceeded }
 
-    private let backend: any SemanticEmbeddingBackend
+    private let nativeBackend: any SemanticEmbeddingBackend
+    private var backend: any SemanticEmbeddingBackend
     private var model: SemanticEmbeddingDescriptor?
     private var generation = 0
     private var vectors: [String: [Double]] = [:]
     private var vectorOrder: [String] = []
+    private let searchBudget: Duration
+    private let now: @Sendable () -> ContinuousClock.Instant
     var preparedModel: SemanticEmbeddingDescriptor? { model }
     var cachedVectorCount: Int { vectors.count }
 
-    init(backend: (any SemanticEmbeddingBackend)? = nil) {
-        self.backend = backend ?? NativeSentenceEmbeddingBackend()
+    init(backend: (any SemanticEmbeddingBackend)? = nil, searchBudget: Duration = defaultSearchBudget,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+        let native = backend ?? NativeSentenceEmbeddingBackend()
+        self.nativeBackend = native; self.backend = native
+        self.searchBudget = max(.zero, min(Self.defaultSearchBudget, searchBudget))
+        self.now = now
     }
 
     /// This is the only operation allowed to initialize the OS embedding factory. It is an
     /// explicit UI preparation, not an automatic asset request; strict air-gap behavior of
     /// OS-managed assets still requires separate runtime qualification.
-    func prepare(language: String) async -> SemanticPreparationResult {
+    func prepare(language: String, configuration: SemanticEmbeddingConfiguration = .apple) async -> SemanticPreparationResult {
         generation += 1
         let expected = generation
         model = nil
@@ -84,21 +114,27 @@ actor SemanticKnowledgeSearch {
         do {
             try gate(expected)
             let language = try Self.normalizedLanguage(language)
-            guard let candidate = try await backend.prepare(language: language) else {
-                return try await unavailable(expected, "No native sentence embedding is available for this language. Lexical search remains available; no hosted fallback is used.")
+            switch configuration {
+            case .apple: backend = nativeBackend
+            case .localServer(let selection): backend = LocalSemanticEmbeddingBackend(selection: selection)
+            }
+            let selectedBackend = backend
+            guard let candidate = try await selectedBackend.prepare(language: language) else {
+                return try await unavailable(expected, "No selected local embedding model is available. Lexical search remains available; no hosted fallback is used.")
             }
             try gate(expected)
             guard (1...Self.maximumDimension).contains(candidate.dimension), candidate.revision >= 0,
+                  !candidate.identity.isEmpty, candidate.identity.utf8.count <= 512,
                   (try? Self.normalizedLanguage(candidate.language)) == language else {
-                return try await unavailable(expected, "The native model metadata did not match the requested language or bounded dimensions. Use lexical search.")
+                return try await unavailable(expected, "The selected model metadata did not match the requested language or bounded dimensions. Use lexical search.")
             }
-            let probe = try await backend.vector(for: Self.preparationProbe)
+            let probe = try await selectedBackend.vector(for: Self.preparationProbe)
             try gate(expected)
             guard Self.unitVector(probe, dimension: candidate.dimension) != nil else {
-                return try await unavailable(expected, "The native model did not pass its synthetic vector check. Use lexical search.")
+                return try await unavailable(expected, "The selected model did not pass its synthetic vector check. Use lexical search.")
             }
             model = candidate
-            return .init(state: .ready, model: candidate, status: "Native sentence ranking prepared for \(candidate.language), revision \(candidate.revision). Quality and strict offline behavior are not certified by this probe.")
+            return .init(state: .ready, model: candidate, status: "\(candidate.displayName) prepared for \(candidate.language). Retrieval quality is not certified by this synthetic check.")
         } catch {
             if generation == expected {
                 model = nil
@@ -126,38 +162,62 @@ actor SemanticKnowledgeSearch {
         await backend.clear()
     }
 
-    func search(query: String, records: [KnowledgeRecord]) async -> SemanticSearchResponse {
+    func search(query: String, records: [KnowledgeRecord],
+                sourceAuthorization: (@MainActor @Sendable (String?) throws -> Void)? = nil) async -> SemanticSearchResponse {
         let expected = generation
         guard let held = model else {
             return response(.lexicalFallback, model: nil, supplied: records.count, status: "Semantic ranking is not prepared. Using explicit lexical fallback.")
         }
+        let selectedBackend = backend
+        let deadline = now().advanced(by: searchBudget)
+        let clockNow = now
+        var consideredSources = 0, candidateChunks = 0, rankedChunks = 0, reusedVectors = 0
         guard query.utf8.count <= 256, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !query.contains("\0") else {
             return response(.lexicalFallback, model: held, supplied: records.count, status: "Semantic queries need 1–256 UTF-8 bytes without NUL. Use a shorter lexical query.")
         }
         do {
             try gate(expected)
-            let batch = Self.makeChunks(records)
+            try checkSearchBudget(deadline)
+            let batch = Self.makeChunks(records, query: query)
+            consideredSources = batch.considered; candidateChunks = batch.chunks.count
             guard !batch.chunks.isEmpty else {
                 return response(.lexicalFallback, model: held, supplied: records.count, considered: batch.considered, partial: batch.partial,
                                 status: "No bounded current source passages were supplied. Lexical search remains available.")
             }
-            let queryVector = try await backend.vector(for: query)
+            try await sourceAuthorization?(nil)
             try gate(expected)
+            try checkSearchBudget(deadline)
+            let queryVector = try await selectedBackend.vector(for: query, sourceAuthorization: {
+                try sourceAuthorization?(nil)
+                guard clockNow() < deadline else { throw Failure.searchBudgetExceeded }
+            })
+            try gate(expected)
+            try checkSearchBudget(deadline)
             guard let queryUnit = Self.unitVector(queryVector, dimension: held.dimension) else {
                 return response(.lexicalFallback, model: held, supplied: records.count, considered: batch.considered, partial: true,
                                 status: "The held local model could not represent this query. Using lexical fallback.")
             }
             var hits: [SemanticKnowledgeHit] = []
-            var cacheHits = 0
             var failures = 0
             for chunk in batch.chunks {
                 try gate(expected)
+                try checkSearchBudget(deadline)
                 let key = Self.cacheKey(chunk, model: held)
                 let unit: [Double]
-                if let cached = vectors[key] { unit = cached; cacheHits += 1 }
+                if let cached = vectors[key] { unit = cached; reusedVectors += 1 }
                 else {
-                    let vector = try await backend.vector(for: chunk.text)
+                    try await sourceAuthorization?(chunk.path)
                     try gate(expected)
+                    try checkSearchBudget(deadline)
+                    let vector = try await selectedBackend.vector(for: chunk.text, sourceAuthorization: {
+                        try sourceAuthorization?(chunk.path)
+                        guard clockNow() < deadline else { throw Failure.searchBudgetExceeded }
+                    })
+                    try gate(expected)
+                    try checkSearchBudget(deadline)
+                    try await sourceAuthorization?(chunk.path)
+                    try gate(expected)
+                    try checkSearchBudget(deadline)
                     guard let validated = Self.unitVector(vector, dimension: held.dimension) else { failures += 1; continue }
                     unit = validated
                     cache(unit, key: key)
@@ -166,8 +226,10 @@ actor SemanticKnowledgeSearch {
                 guard score.isFinite else { failures += 1; continue }
                 hits.append(.init(sourcePath: chunk.path, sourceContentHash: chunk.hash, chunk: chunk.text,
                                   chunkIndex: chunk.index, score: min(1, max(-1, score)), coverageNote: chunk.coverageNote))
+                rankedChunks = hits.count
             }
             try gate(expected)
+            try checkSearchBudget(deadline)
             let ranked = hits.count
             hits.sort { first, second in
                 if first.score != second.score { return first.score > second.score }
@@ -179,12 +241,19 @@ actor SemanticKnowledgeSearch {
             let partial = batch.partial || failures > 0
             return .init(mode: ranked == 0 ? .lexicalFallback : .semantic, model: held, hits: Array(unique),
                          coverage: .init(suppliedSources: records.count, consideredSources: batch.considered, candidateChunks: batch.chunks.count,
-                                         rankedChunks: ranked, cacheHits: cacheHits, partial: partial,
+                                         rankedChunks: ranked, cacheHits: reusedVectors, partial: partial,
                                          note: Self.coverageNote(partial: partial)),
                          status: ranked == 0 ? "No valid local passage vectors were produced. Using lexical fallback." : "Ranked local source passages. Cosine scores describe ordering, not confidence or task completion; merge with lexical results.")
         } catch {
             if Task.isCancelled || expected != generation || error is CancellationError {
                 return response(.cancelled, model: nil, supplied: records.count, status: "Semantic ranking canceled or invalidated. No stale results were published.")
+            }
+            if error is Failure {
+                return .init(mode: .lexicalFallback, model: held, hits: [],
+                             coverage: .init(suppliedSources: records.count, consideredSources: consideredSources,
+                                             candidateChunks: candidateChunks, rankedChunks: rankedChunks,
+                                             cacheHits: reusedVectors, partial: true, note: Self.coverageNote(partial: true)),
+                             status: "Meaning-based ranking reached its time limit. Keyword results were used; passage ranking was incomplete.")
             }
             return response(.lexicalFallback, model: held, supplied: records.count, partial: true,
                             status: "The held local model could not finish ranking. Using lexical fallback; no hosted model was called.")
@@ -201,6 +270,11 @@ actor SemanticKnowledgeSearch {
     private func gate(_ expected: Int) throws {
         try Task.checkCancellation()
         guard expected == generation else { throw CancellationError() }
+    }
+    /// Stops admitting more work after the aggregate budget. A request already
+    /// sent to a local server can settle up to its own 30-second deadline later.
+    private func checkSearchBudget(_ deadline: ContinuousClock.Instant) throws {
+        guard now() < deadline else { throw Failure.searchBudgetExceeded }
     }
     private func clearVectors() { vectors.removeAll(); vectorOrder.removeAll() }
     private func cache(_ vector: [Double], key: String) {
@@ -231,7 +305,7 @@ actor SemanticKnowledgeSearch {
         let coverageNote: String?
     }
     struct Batch: Equatable { let chunks: [Chunk]; let considered: Int; let partial: Bool }
-    static func makeChunks(_ records: [KnowledgeRecord]) -> Batch {
+    static func makeChunks(_ records: [KnowledgeRecord], query: String = "") -> Batch {
         var groups: [[Chunk]] = []
         var paths = Set<String>()
         var partial = records.count > maximumSources
@@ -246,7 +320,7 @@ actor SemanticKnowledgeSearch {
             var cursor = record.text.startIndex
             var chunks: [Chunk] = []
             var segment = 0
-            while cursor < record.text.endIndex, segment < maximumChunksPerSource {
+            while cursor < record.text.endIndex {
                 var end = cursor
                 var bytes = 0
                 var characters = 0
@@ -264,8 +338,8 @@ actor SemanticKnowledgeSearch {
                 }
                 cursor = end; segment += 1
             }
-            if cursor < record.text.endIndex { partial = true }
-            groups.append(chunks)
+            if chunks.count > maximumChunksPerSource { partial = true }
+            groups.append(selectPassages(chunks, query: query))
         }
         // Fair first pass across sources, then additional passages; do not let the first
         // long files consume all 256 slots before later authorized sources are considered.
@@ -278,6 +352,32 @@ actor SemanticKnowledgeSearch {
         }
         return Batch(chunks: selected, considered: groups.count, partial: partial)
     }
+    /// Scan only the supplied bounded text, then embed at most four passages. Query
+    /// matches can select late passages; evenly spaced samples keep useful coverage
+    /// when the question uses different vocabulary. This is still a partial search.
+    private static func selectPassages(_ chunks: [Chunk], query: String) -> [Chunk] {
+        guard chunks.count > maximumChunksPerSource else { return chunks }
+        let terms = Set(query.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 })
+        var scored: [(index: Int, score: Int)] = []
+        for (index, chunk) in chunks.enumerated() {
+            let words = Set(chunk.text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted))
+            scored.append((index: index, score: terms.intersection(words).count))
+        }
+        scored.sort { first, second in
+            first.score == second.score ? first.index < second.index : first.score > second.score
+        }
+        let matching = scored.filter { $0.score > 0 }
+        var selected: [Int] = matching.prefix(2).map { $0.index }
+        for index in [0, chunks.count - 1, chunks.count / 3, chunks.count * 2 / 3]
+            where selected.count < maximumChunksPerSource && !selected.contains(index) {
+            selected.append(index)
+        }
+        return selected.sorted().enumerated().map { slot, index in
+            let chunk = chunks[index]
+            let coverage = [chunk.coverageNote, "Selected passage \(index + 1) of \(chunks.count); other passages were not embedded."].compactMap { $0 }.joined(separator: " ")
+            return Chunk(path: chunk.path, hash: chunk.hash, index: slot, text: chunk.text, coverageNote: coverage)
+        }
+    }
     private static func unitVector(_ value: [Double]?, dimension: Int) -> [Double]? {
         guard let value, value.count == dimension, value.allSatisfy(\.isFinite) else { return nil }
         let normSquared = value.reduce(0.0) { $0 + $1 * $1 }
@@ -286,7 +386,7 @@ actor SemanticKnowledgeSearch {
         return value.map { $0 / norm }
     }
     private static func cacheKey(_ chunk: Chunk, model: SemanticEmbeddingDescriptor) -> String {
-        let text = "sentence-v1\0\(model.language)\0\(model.revision)\0\(model.dimension)\0\(chunk.path)\0\(chunk.hash)\0\(chunk.index)\0\(chunk.text)"
+        let text = "sentence-v2\0\(model.identity)\0\(model.language)\0\(model.revision)\0\(model.dimension)\0\(chunk.path)\0\(chunk.hash)\0\(chunk.index)\0\(chunk.text)"
         return SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     static func normalizedLanguage(_ language: String) throws -> String {

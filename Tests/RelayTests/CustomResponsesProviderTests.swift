@@ -1098,8 +1098,8 @@ import Testing
         store.configuration = b
         store.configuration = a
         #expect(!store.isCustomResponsesKeySaveAdmissionCurrent(abaAdmission, typedBaseURL: Self.endpointA.baseURLString))
-        #expect(draft.displayedValue(for: store.configuration, typedBaseURL: Self.endpointA.baseURLString, storeEpoch: store.customResponsesKeySaveEpoch).isEmpty)
-        #expect(!draft.isCurrent(submittedABA, configuration: store.configuration, typedBaseURL: Self.endpointA.baseURLString, storeEpoch: store.customResponsesKeySaveEpoch))
+        #expect(draft.displayedValue(for: store.configuration, typedBaseURL: Self.endpointA.baseURLString, storeEpoch: store.modelPreparationEpoch).isEmpty)
+        #expect(!draft.isCurrent(submittedABA, configuration: store.configuration, typedBaseURL: Self.endpointA.baseURLString, storeEpoch: store.modelPreparationEpoch))
         #expect(!(await queuedABA.value))
         #expect(!custody.didEnter && custody.destinations.isEmpty && store.configuration == a && !store.isPreparingModel)
 
@@ -1125,11 +1125,11 @@ import Testing
             "SYNTHETIC-KEY-B-146800",
             for: store.configuration,
             typedBaseURL: Self.endpointB.baseURLString,
-            storeEpoch: store.customResponsesKeySaveEpoch
+            storeEpoch: store.modelPreparationEpoch
         )
         #expect(unappliedDraft.value.isEmpty)
-        #expect(unappliedDraft.displayedValue(for: store.configuration, typedBaseURL: Self.endpointB.baseURLString, storeEpoch: store.customResponsesKeySaveEpoch).isEmpty)
-        #expect(unappliedDraft.submission(for: store.configuration, typedBaseURL: Self.endpointB.baseURLString, storeEpoch: store.customResponsesKeySaveEpoch) == nil)
+        #expect(unappliedDraft.displayedValue(for: store.configuration, typedBaseURL: Self.endpointB.baseURLString, storeEpoch: store.modelPreparationEpoch).isEmpty)
+        #expect(unappliedDraft.submission(for: store.configuration, typedBaseURL: Self.endpointB.baseURLString, storeEpoch: store.modelPreparationEpoch) == nil)
 
         store.stop()
         await store.waitForConversationTaskToSettle()

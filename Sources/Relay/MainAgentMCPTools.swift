@@ -1,21 +1,22 @@
 import CryptoKit
 import Foundation
 
-/// Two fixed SDK schemas; remote names/descriptions/schema are tool DATA, never
+/// Fixed SDK schemas; remote names/descriptions/schema are tool DATA, never
 /// native registrations, permission, model instructions or account attestation.
 @MainActor enum MainAgentMCPTools {
     static let catalogName = "mcp_catalog", readName = "mcp_read"
-    static let names: Set<String> = [catalogName, readName]
+    static let reviewedNames: Set<String> = [readName, CuratedMCPNotionActions.targetName, CuratedMCPNotionActions.commentName]
+    static let names: Set<String> = reviewedNames.union([catalogName])
     static let maximumResultBytes = 3_000
-    enum Failure: LocalizedError {
+    enum Failure: LocalizedError, Equatable {
         case unavailable, arguments, target, replay, limit
         var errorDescription: String? {
             switch self {
             case .unavailable: "The selected MCP connection or task read is unavailable. Its recorded outcome is retained; no remote request was repeated."
-            case .arguments: "Use a returned MCP target_id and a JSON object up to 4096 bytes."
-            case .target: "List the current connection again and review an available read. Unknown, changed or write tools cannot be called."
-            case .replay: "This remote read was already attempted in this task. Check its known outcome; Relay will not repeat it automatically."
-            case .limit: "This connection reached its bounded task-read limit. Disconnect before starting another explicitly reviewed connection session."
+            case .arguments: "Use the exact returned target ID and the selected tool's typed input fields. Unsupported or oversized arguments were refused."
+            case .target: "List the current connection again and review an available target. Unknown, changed or unsupported actions cannot be called."
+            case .replay: "This remote request was already attempted in this task. Check its known outcome; Relay will not repeat it automatically."
+            case .limit: "The selected MCP service reached a local request limit. Earlier write attempts remain recorded; no request was sent."
             }
         }
     }
@@ -62,7 +63,16 @@ import Foundation
         guard let best else { throw Failure.unavailable }; return best
     }
     static func fact(_ result: ToolResult) -> ToolResult {
-        ToolResult(summary: "The MCP request outcome is recorded; its private response is unavailable for this task.",
+        if let receipt = result.mcpTaskReceipt, receipt.toolName == CuratedMCPNotionActions.commentName,
+           receipt.reportedVerified, result.verified, digest(result) == receipt.resultDigest {
+            return ToolResult(summary: "Added the reviewed Notion comment",
+                evidence: "A separate current read matched its exact comment ID, page, author, and complete text. No resend was performed.", verified: true)
+        }
+        if result.mcpTaskReceipt?.toolName == CuratedMCPNotionActions.targetName {
+            return ToolResult(summary: "Read the Notion account and page for review; no comment was sent.",
+                evidence: "A separate exact comment review is required before sending.", verified: false)
+        }
+        return ToolResult(summary: "The MCP request outcome is recorded; its private response is unavailable for this task.",
             evidence: "No remote request was repeated. A returned response is a snapshot, not independent verification of an action or user goal.", verified: result.mcpTaskReceipt?.toolName == catalogName && result.verified)
     }
     nonisolated static func digest(_ result: ToolResult) -> Data {

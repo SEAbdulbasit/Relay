@@ -218,6 +218,14 @@ struct CompletionLoopTests {
         }
         let grants = selected.map { [ScopeGrant(path: $0.path)] } ?? []
         tools.grants = grants
+        let arguments: [String: JSONValue]
+        switch tool {
+        case "search_files": arguments = ["query": .string("needle")]
+        case "read_calendar": arguments = ["days": .string("7")]
+        case "read_file": arguments = ["path": .string("/synthetic/completion-source.txt")]
+        case "read_browser_page": arguments = ["url": .string("https://example.test/source"), "browser": .string("Chrome")]
+        default: arguments = ["query": .string("selected synthetic source")]
+        }
         let store = AssistantStore(persistenceURL: nil, complete: { input, _, _ in
             turns += 1
             #expect(!input.contains { $0.content.hasPrefix("Reconsider your proposed handoff") })
@@ -227,7 +235,7 @@ struct CompletionLoopTests {
                 #expect(feedback.verified && feedback.summary.contains(expectedPath))
             }
             return turns == 1
-                ? ModelReply(content: "", toolCalls: [ToolCall(name: tool, arguments: tool == "search_files" ? ["query": .string("needle")] : tool == "read_calendar" ? ["days": .string("7")] : [:])])
+                ? ModelReply(content: "", toolCalls: [ToolCall(name: tool, arguments: arguments)])
                 : ModelReply(content: body, toolCalls: [])
         }, conversationHistory: calendarFixture?.history, execute: { _ in
             #expect(tool != "search_files" && tool != "read_calendar")
@@ -242,7 +250,10 @@ struct CompletionLoopTests {
             let fixture = try #require(calendarFixture)
             dispatches += 1
             return try await fixture.worker.read(call: call, scope: scope).result
-        }, calendarReadWorker: calendarFixture?.worker)
+        }, calendarReadWorker: calendarFixture?.worker,
+            // The source kind is parameterized outside a deliberately generic
+            // prompt. This test qualifies completion, not tool discovery.
+            taskToolSelectionEnabled: false)
         do {
             if let calendarFixture { store.calendarSource.selectedCalendarIDs = calendarFixture.source.selectedCalendarIDs }
             store.grants = grants

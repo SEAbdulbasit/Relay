@@ -343,10 +343,7 @@ final class LocalModelClient {
     private static func toolProtocol(for tools: [ToolDefinition]) -> String {
         return tools.isEmpty ? "" : """
 
-        TOOL PROTOCOL: Call the native function with exactly the available action name and a structured JSON argument object matching its schema.
-        Do not wrap actions in another function or encode the argument object as a string. Do not invent tools.
-        The application validates scope, approval and results. It alone executes requested actions.
-        Names and argument schemas are supplied once through the native registry.
+        TOOL PROTOCOL: Exact supplied native function + schema-matching JSON argument object. Never wrap/stringify that object or invent tools. Relay alone validates scope, approval/results and executes.
         """
     }
 
@@ -392,8 +389,10 @@ final class LocalModelClient {
             }
             calls.append(ToolCall(id: id, name: call.name, arguments: arguments))
         }
-        // Thought/reasoning channels are intentionally not exposed to UI or persisted.
-        let text = message.toString
+        // Only the explicit final channel can supply an otherwise absent answer.
+        // Thought/reasoning channels never become UI text or persisted history.
+        let content = message.toString
+        let text = content.isEmpty ? (message.channels["final"] ?? "") : content
         guard text.utf8.count <= 128 * 1_024 else { throw RelayError.message("Gemma returned an oversized response. Check the selected package's tool-use support.") }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !calls.isEmpty else { throw ModelProtocolError.emptyResponse }
         return ModelReply(content: text, toolCalls: calls)

@@ -9,7 +9,8 @@ import Testing
         #expect(!connector.taskReadsEnabled && connector.endpoint == nil)
         connector.setTaskReadsEnabled(true)
         #expect(!connector.taskReadsEnabled)
-        #expect(MainAgentMCPTools.names == ["mcp_catalog", "mcp_read"])
+        #expect(MainAgentMCPTools.names == ["mcp_catalog", "mcp_read", "mcp_notion_comment_target", "mcp_notion_add_comment"])
+        #expect(connector.taskToolDefinitions.map(\.name) == MainAgentMCPTools.definitions.map(\.name))
         #expect(throws: MainAgentMCPTools.Failure.self) {
             try MainAgentMCPTools.readArguments(.init(name: "mcp_read", arguments: ["target_id": .string("write_fixture")]))
         }

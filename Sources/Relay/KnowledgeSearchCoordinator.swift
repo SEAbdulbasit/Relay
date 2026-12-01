@@ -6,8 +6,12 @@ import Observation
 @Observable @MainActor
 final class KnowledgeSearchCoordinator {
     enum State { case off, preparing, ready, unavailable }
+    enum Provider: String, CaseIterable { case apple, localServer }
     private(set) var state: State = .off
     var language = "en"
+    var provider: Provider = .apple
+    var embeddingEndpoint = "http://127.0.0.1:1234/v1"
+    var embeddingModel = ""
     private(set) var status = "Keyword search is ready. Meaning-based search is off."
     private(set) var coverage: String?
     private(set) var activeSearches = 0
@@ -28,24 +32,39 @@ final class KnowledgeSearchCoordinator {
     /// Explicit setup only; source passages are never provided to the preparation probe.
     func prepare() {
         controlGeneration += 1; sourceGeneration += 1
-        let expected = controlGeneration, requestedLanguage = language
+        let expected = controlGeneration, requestedLanguage = language, requestedProvider = provider
+        let requestedEndpoint = embeddingEndpoint, requestedModel = embeddingModel
         let previous = controlTask, invalidation = cacheTask
         previous?.cancel()
         state = .preparing; coverage = nil
-        status = "Checking local language support… Keyword search is still available."
+        status = "Preparing selected local search model… Keyword search is still available."
         controlTask = Task { [weak self] in
             await previous?.value; await invalidation?.value
             guard let self, !Task.isCancelled, self.controlGeneration == expected else { return }
-            let result = await self.service.prepare(language: requestedLanguage)
+            let configuration: SemanticEmbeddingConfiguration
+            do {
+                switch requestedProvider {
+                case .apple: configuration = .apple
+                case .localServer:
+                    configuration = .localServer(try LMStudioSelection(endpoint: LMStudioEndpoint(baseURL: requestedEndpoint), modelID: requestedModel))
+                }
+            } catch {
+                await self.service.clear()
+                guard !Task.isCancelled, self.controlGeneration == expected else { return }
+                self.state = .unavailable; self.status = error.localizedDescription
+                self.controlTask = nil
+                return
+            }
+            let result = await self.service.prepare(language: requestedLanguage, configuration: configuration)
             guard !Task.isCancelled, self.controlGeneration == expected else { return }
             switch result.state {
             case .ready:
                 self.state = .ready
                 let name = Locale.current.localizedString(forLanguageCode: result.model?.language ?? requestedLanguage) ?? requestedLanguage
-                self.status = "Meaning-based search is ready for \(name). Keyword matches remain included."
+                self.status = "\(result.model?.displayName ?? "Meaning-based search") is ready for \(name). Keyword matches remain included."
             case .unavailable:
                 self.state = .unavailable
-                self.status = "Local meaning-based search could not be prepared for this language. Keyword search stays available."
+                self.status = "The selected local embedding model could not be prepared. Check its availability, model identifier and language. Keyword search stays available."
             case .cancelled:
                 self.state = .off; self.status = "Preparation stopped. Keyword search stays available."
             }
@@ -91,7 +110,14 @@ final class KnowledgeSearchCoordinator {
         await invalidation?.value
         try Task.checkCancellation()
         guard expected == sourceGeneration, state == .ready else { throw CancellationError() }
-        let response = await service.search(query: query, records: records)
+        let retained = Dictionary(uniqueKeysWithValues: records.map { ($0.sourcePath, $0) })
+        let response = await service.search(query: query, records: records, sourceAuthorization: { [weak self] path in
+            guard let self, self.sourceGeneration == expected, self.state == .ready else { throw CancellationError() }
+            guard let path else { return }
+            guard let record = retained[path],
+                  (try? ToolPolicy.scopedURL(path, grants: constraint)) != nil,
+                  self.knowledge.revalidate(record, grants: self.currentGrants()) else { throw CancellationError() }
+        })
         try Task.checkCancellation()
         guard expected == sourceGeneration, state == .ready, response.mode != .cancelled else { throw CancellationError() }
         // The source may be changed/deleted/revoked during the actor hop. Rehash through
@@ -104,7 +130,9 @@ final class KnowledgeSearchCoordinator {
             throw RelayError.message("Selected sources changed while searching. Search again with the current sources; no old passages were returned.")
         }
         guard response.mode == .semantic else {
-            coverage = "Keyword results were used for this query."
+            coverage = response.coverage.partial
+                ? "\(response.status) Ranked \(response.coverage.rankedChunks) of \(response.coverage.candidateChunks) candidate passages."
+                : "Keyword results were used for this query."
             return currentLexical
         }
         var seen = Set<String>(), combined: [KnowledgeSearchResult] = []

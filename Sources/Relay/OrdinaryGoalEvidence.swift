@@ -70,6 +70,10 @@ import Foundation
             self.run = run.taskID; attempt = run.attemptID; self.proposal = proposal
             provider = Data(call.id.utf8); digest = ToolPolicy.fingerprint(call)
         }
+        init(preparation: MCPTaskReceipt) {
+            run = preparation.runID; attempt = preparation.attemptID; proposal = preparation.proposalID
+            provider = preparation.providerID; digest = preparation.coverageFingerprint
+        }
     }
     private struct Entry { var seed: NativeGoalEffectSeed? }
     private var epoch = UUID()
@@ -101,6 +105,16 @@ import Foundation
     func revokeCapabilities() {
         epoch = UUID()
         for key in Array(entries.keys) { entries[key] = Entry(seed: nil) }
+    }
+    /// Retire just the preparation of an actually verified same-target remote
+    /// effect. Other reads, targets, uncertain writes and unrelated goals remain
+    /// unresolved. Model text, decoded results and true booleans cannot mint it.
+    func supersedeVerifiedMCPPreparation(call: ToolCall, result: ToolResult, scope: MainAgentMCPTools.Scope) throws {
+        guard scope.run.relation.logicalTaskID == logicalTaskID,
+              let receipt = result.mcpTaskReceipt,
+              let preparation = try receipt.consumeSupersededPreparation(call: call, result: result, scope: scope),
+              preparation.logicalTaskID == logicalTaskID else { return }
+        if entries.removeValue(forKey: Key(preparation: preparation)) != nil { epoch = UUID() }
     }
     @MainActor struct Ticket {
         let seeds: [NativeGoalEffectSeed]

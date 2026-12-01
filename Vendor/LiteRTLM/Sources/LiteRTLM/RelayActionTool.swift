@@ -11,7 +11,7 @@ public enum RelayNativeTools {
         "control_native_window", "native_observation", "native_pointer", "native_key", "native_type_unsent",
         "set_value", "scroll_control", "press_control", "open_url", "browser_navigate", "search_web",
         "inspect_browser_tabs", "bookmark_browser_tab", "focus_browser_tab",
-        "search_finder", "capability_probe", "search_history", "read_history", "proofread_text", "summarize_screen", "mcp_catalog", "mcp_read",
+        "search_finder", "capability_probe", "search_history", "read_history", "proofread_text", "summarize_screen", "mcp_catalog", "mcp_read", "discover_tools", "load_skill", "mcp_notion_comment_target", "mcp_notion_add_comment",
     ]
     public static func makeTools(named names: [String]) throws -> [Tool] {
         try names.map { name in
@@ -63,10 +63,43 @@ public enum RelayNativeTools {
             case "summarize_screen": return RelaySummarizeScreenTool()
             case "mcp_catalog": return RelayMCPCatalogTool()
             case "mcp_read": return RelayMCPReadTool()
+            case "discover_tools": return RelayDiscoverToolsTool()
+            case "load_skill": return RelayLoadSkillTool()
+            case "mcp_notion_comment_target": return RelayNotionCommentTargetTool()
+            case "mcp_notion_add_comment": return RelayNotionAddCommentTool()
             default: throw NSError(domain: "Relay.ActionSchema", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsupported native action schema."])
             }
         }
     }
+}
+
+private struct RelayDiscoverToolsTool: RelaySchemaTool {
+    static let name = "discover_tools"
+    static let description = "Find tools/skills; query=all exposes all."
+    @ToolParam(description: "Query") var query: String
+    init() {}
+}
+
+private struct RelayLoadSkillTool: RelaySchemaTool {
+    static let name = "load_skill"
+    static let description = "Load a listed workflow; no grants/code."
+    @ToolParam(description: "Skill ID") var skill_id: String
+    init() {}
+}
+
+private struct RelayNotionCommentTargetTool: RelaySchemaTool {
+    static let name = "mcp_notion_comment_target"
+    static let description = "Review a read of a Notion page and connected account before commenting. Returns an ephemeral action_target_id; no write."
+    @ToolParam(description: "Exact Notion page UUID from an authorized source.") var page_id: String
+    init() {}
+}
+
+private struct RelayNotionAddCommentTool: RelaySchemaTool {
+    static let name = "mcp_notion_add_comment"
+    static let description = "Add one plain-text page comment after exact user review. Use returned action_target_id. Never retry an uncertain write; independently reads comments afterward."
+    @ToolParam(description: "Returned action target") var action_target_id: String
+    @ToolParam(description: "Exact plain text, at most 1600 UTF-8 bytes; no mentions or rich formatting.") var text: String
+    init() {}
 }
 
 private struct RelayCreateCalendarEventTool: RelaySchemaTool {

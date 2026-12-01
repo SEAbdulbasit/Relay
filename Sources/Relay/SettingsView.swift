@@ -480,6 +480,13 @@ struct SettingsView: View {
                 onDeviceModelsCard
             }
 
+            ActionModelSettingsView(preferences: store.actionModel,
+                busy: store.isRunning || store.isPreparingModel || store.auxiliaryInferenceBusy,
+                check: { await store.checkActionModel() }, cancel: { store.cancelActionModelCheck() },
+                canChange: { !store.isRunning && !store.isPreparingModel && !store.auxiliaryInferenceBusy })
+            RelaySkillsSettingsView(busy: store.isRunning || store.isPreparingModel,
+                canChange: { !store.isRunning && !store.isPreparingModel })
+
             DisclosureGroup("Where requests go & how sign-in is stored") {
                 note("Gemma runs on this Mac. LM Studio uses your configured server. Claude and ChatGPT use your existing CLI sign-in. API providers receive your requests; their keys are stored in macOS Keychain.", icon: "lock.shield")
                     .padding(.top, 12)
@@ -1773,10 +1780,10 @@ private struct WorkspaceProviderDescriptor {
         ),
         WorkspaceProviderDescriptor(
             backend: .lmStudio,
-            title: "LM Studio",
+            title: "Local model server",
             badge: "Local Server",
             icon: "server.rack",
-            subtitle: "Connects to your local LM Studio server"
+            subtitle: "LM Studio, LiteRT-LM or a compatible local server"
         ),
         WorkspaceProviderDescriptor(
             backend: .openRouter,

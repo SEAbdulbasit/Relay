@@ -49,7 +49,10 @@ import Testing
         }, conversationHistory: history, execute: { call in otherCalls += 1; return try await tools.execute(call) },
         executeFileRead: { call, scope in
             reads += 1; return try await tools.execute(call, fileReadScope: scope, fileReadWorker: worker)
-        }, fileReadWorker: worker, multiAgent: multi)
+        }, fileReadWorker: worker, multiAgent: multi,
+            // The independent arithmetic probe tests source-proof reuse across
+            // turns rather than the task vocabulary/discovery boundary.
+            taskToolSelectionEnabled: false)
         do {
             await store.waitForConversationTaskToSettle(); store.grants = grants
             store.draft = "Read the selected export, inspect the selected inventory, and report current evidence."

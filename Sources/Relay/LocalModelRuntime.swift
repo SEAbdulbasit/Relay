@@ -13,14 +13,32 @@ import Foundation
 }
 
 @MainActor final class NativeLocalModelRuntime: LocalModelRuntime {
+    // LiteRT-LM reads process-wide experimental flags while initializing an
+    // engine and creating a conversation. These short setup operations must
+    // settle before another runtime changes them; generation itself is independent.
+    private static let configurationLease = LocalInferenceLease()
     private let engine: LiteRTLM.Engine
+    private let backend: String
+    private let visionTokenBudget: Int32
     let speculativeDecodingActive: Bool
-    init(engine: LiteRTLM.Engine, speculativeDecodingActive: Bool = false) {
+    private init(engine: LiteRTLM.Engine, backend: String, visionTokenBudget: Int32, speculativeDecodingActive: Bool) {
         self.engine = engine
+        self.backend = backend
+        self.visionTokenBudget = visionTokenBudget
         self.speculativeDecodingActive = speculativeDecodingActive
     }
 
-    static func configureExperimentalFlags(backend: String, enableSpeculativeDecoding: Bool, visionTokenBudget: Int32 = 560) {
+    static func withConfiguration<Value>(backend: String, enableSpeculativeDecoding: Bool,
+                                         visionTokenBudget: Int32 = 560,
+                                         operation: () async throws -> Value) async throws -> Value {
+        try await configurationLease.withLease {
+            configureExperimentalFlags(backend: backend, enableSpeculativeDecoding: enableSpeculativeDecoding,
+                                       visionTokenBudget: visionTokenBudget)
+            return try await operation()
+        }
+    }
+
+    private static func configureExperimentalFlags(backend: String, enableSpeculativeDecoding: Bool, visionTokenBudget: Int32 = 560) {
         LiteRTLM.ExperimentalFlags.optIntoExperimentalAPIs()
         LiteRTLM.ExperimentalFlags.gpuEnableMetalResidencySet = (backend == "gpu")
         LiteRTLM.ExperimentalFlags.filterChannelContentFromKvCache = true
@@ -51,23 +69,53 @@ import Foundation
             let advertised = info.maxVisionTokenBudget()
             visionBudget = Int32(supported.max() ?? (advertised > 0 ? min(280, advertised) : 280))
         } else { visionBudget = 560 }
-        configureExperimentalFlags(backend: backend, enableSpeculativeDecoding: useSpeculativeDecoding, visionTokenBudget: visionBudget)
         do {
-            let engine = LiteRTLM.Engine(engineConfig: config)
-            try await engine.initialize()
-            return NativeLocalModelRuntime(engine: engine, speculativeDecodingActive: useSpeculativeDecoding)
+            return try await withConfiguration(backend: backend, enableSpeculativeDecoding: useSpeculativeDecoding,
+                                                visionTokenBudget: visionBudget) {
+                let engine = LiteRTLM.Engine(engineConfig: config)
+                try await engine.initialize()
+                try Task.checkCancellation()
+                return NativeLocalModelRuntime(engine: engine, backend: backend, visionTokenBudget: visionBudget,
+                                               speculativeDecodingActive: useSpeculativeDecoding)
+            }
         } catch {
+            try Task.checkCancellation()
             guard useSpeculativeDecoding else { throw error }
             // Fall back cleanly if the selected .litertlm package does not bundle MTP draft heads.
-            configureExperimentalFlags(backend: backend, enableSpeculativeDecoding: false)
-            let fallbackEngine = LiteRTLM.Engine(engineConfig: config)
-            try await fallbackEngine.initialize()
-            return NativeLocalModelRuntime(engine: fallbackEngine, speculativeDecodingActive: false)
+            return try await withConfiguration(backend: backend, enableSpeculativeDecoding: false,
+                                                visionTokenBudget: visionBudget) {
+                let fallbackEngine = LiteRTLM.Engine(engineConfig: config)
+                try await fallbackEngine.initialize()
+                try Task.checkCancellation()
+                return NativeLocalModelRuntime(engine: fallbackEngine, backend: backend, visionTokenBudget: visionBudget,
+                                               speculativeDecodingActive: false)
+            }
         }
     }
 
     func createConversation(config: LiteRTLM.ConversationConfig) async throws -> any LocalConversationSession {
-        NativeLocalConversationSession(conversation: try await engine.createConversation(with: config))
+        try await Self.withConfiguration(backend: backend, enableSpeculativeDecoding: speculativeDecodingActive,
+                                         visionTokenBudget: visionTokenBudget) {
+            let bounded = Self.conversationConfiguration(config, visionTokenBudget: visionTokenBudget,
+                                                         speculativeDecodingActive: speculativeDecodingActive)
+            let conversation = try await engine.createConversation(with: bounded)
+            return NativeLocalConversationSession(conversation: conversation)
+        }
+    }
+
+    /// Capture every setting used by sendMessage in the conversation. In
+    /// particular a nonnil visual budget prevents an SDK read of global flags
+    /// while another independent engine is being configured.
+    static func conversationConfiguration(_ config: LiteRTLM.ConversationConfig, visionTokenBudget: Int32,
+                                           speculativeDecodingActive: Bool) -> LiteRTLM.ConversationConfig {
+        LiteRTLM.ConversationConfig(systemMessage: config.systemMessage, initialMessages: config.initialMessages,
+            tools: config.tools, samplerConfig: config.samplerConfig, loraPath: config.loraPath,
+            audioLoraPath: config.audioLoraPath, enableToolCallStreaming: config.enableToolCallStreaming,
+            thinkingConfig: config.thinkingConfig, automaticToolCalling: config.automaticToolCalling,
+            enableResponseFormat: config.enableResponseFormat,
+            visualTokenBudget: min(config.visualTokenBudget ?? visionTokenBudget, visionTokenBudget),
+            enableSpeculativeDecoding: config.enableSpeculativeDecoding ?? speculativeDecodingActive,
+            chatTemplate: config.chatTemplate)
     }
 }
 
@@ -75,9 +123,11 @@ import Foundation
     private nonisolated let conversation: LiteRTLM.Conversation
     init(conversation: LiteRTLM.Conversation) { self.conversation = conversation }
     func send(_ message: LiteRTLM.Message) async throws -> LiteRTLM.Message {
-        // Streaming in v0.18.1 dispatches tools despite automaticToolCalling:false.
-        // The non-streaming API returns the native calls without executing them.
-        try await conversation.sendMessage(message, maxOutputTokens: LocalModelClient.maximumOutputTokens, thinkingConfig: LiteRTLM.ThinkingConfig(enableThinking: false))
+        // Manual streaming has a local SDK fix and bounded reduction tests, but
+        // native callback teardown/draining still needs qualification before it
+        // can own the shared production inference lease. Keep the settled API.
+        try await conversation.sendMessage(message, maxOutputTokens: LocalModelClient.maximumOutputTokens,
+            thinkingConfig: LiteRTLM.ThinkingConfig(enableThinking: false))
     }
     nonisolated func cancel() { try? conversation.cancel() }
 }

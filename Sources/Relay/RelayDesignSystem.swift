@@ -267,6 +267,18 @@ enum RelayColors {
 
     static func resolvedNSColor(_ color: Color, for mode: RelayAppearanceMode) -> NSColor {
         let targetAppearance = mode.nsAppearance ?? NSApp?.effectiveAppearance ?? NSAppearance(named: .darkAqua)
+        return withDrawingAppearance(mode) {
+            var resolved: NSColor = NSColor(color)
+            targetAppearance?.performAsCurrentDrawingAppearance {
+                resolved = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+            }
+            return resolved.usingColorSpace(.sRGB) ?? resolved
+        }
+    }
+
+    /// Resolve an entire synchronous offscreen drawing in the requested theme
+    /// without changing the user's saved appearance or sending notifications.
+    static func withDrawingAppearance<Result>(_ mode: RelayAppearanceMode, _ drawing: () throws -> Result) rethrows -> Result {
         let threadDict = Thread.current.threadDictionary
         let previousOverride = threadDict[appearanceOverrideThreadKey]
         threadDict[appearanceOverrideThreadKey] = mode.rawValue
@@ -277,11 +289,7 @@ enum RelayColors {
                 threadDict.removeObject(forKey: appearanceOverrideThreadKey)
             }
         }
-        var resolved: NSColor = NSColor(color)
-        targetAppearance?.performAsCurrentDrawingAppearance {
-            resolved = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
-        }
-        return resolved.usingColorSpace(.sRGB) ?? resolved
+        return try drawing()
     }
 
     static var accentNSColor: NSColor {

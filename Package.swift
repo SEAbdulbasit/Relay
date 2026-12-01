@@ -7,7 +7,7 @@ let package = Package(
     dependencies: [.package(path: "Vendor/LiteRTLM")],
     targets: [
         .target(name: "RelayJournal", linkerSettings: [.linkedLibrary("sqlite3")]),
-        .executableTarget(name: "Relay", dependencies: ["RelayJournal", "PolicyMetadataProcess", .product(name: "LiteRTLM", package: "LiteRTLM")], swiftSettings: [.defaultIsolation(MainActor.self), .enableUpcomingFeature("NonisolatedNonsendingByDefault")]),
+        .executableTarget(name: "Relay", dependencies: ["RelayJournal", "PolicyMetadataProcess", .product(name: "LiteRTLM", package: "LiteRTLM")], resources: [.copy("Skills")], swiftSettings: [.defaultIsolation(MainActor.self), .enableUpcomingFeature("NonisolatedNonsendingByDefault")]),
         .executableTarget(name: "RelayAccessibilityFixture", swiftSettings: [.defaultIsolation(MainActor.self)]),
         .executableTarget(name: "JournalCrashFixture", dependencies: ["RelayJournal"], path: "Tests/JournalCrashFixture"),
         .testTarget(name: "RelayJournalTests", dependencies: ["RelayJournal"]),

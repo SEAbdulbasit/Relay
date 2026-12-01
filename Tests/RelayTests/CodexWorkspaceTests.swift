@@ -108,7 +108,10 @@ struct CodexWorkspaceTests {
                 definitions = tools
                 return ModelReply(content: "Hosted fixture answer.", toolCalls: [])
             },
-            codexCheck: {}
+            codexCheck: {},
+            // Exercise provider/history isolation with a scripted read/write
+            // sequence; task discovery is qualified in TaskToolSelectionTests.
+            taskToolSelectionEnabled: false
         )
         do {
             store.grants = grants
@@ -414,7 +417,7 @@ struct CodexWorkspaceTests {
         #expect(!result.content.contains("available with the local model only"))
         #expect(store.activity.contains {
             $0.name == action.name && $0.status == "failed / inspect before retry"
-                && $0.detail == "This tool is available with the configured model route, not Codex."
+                && $0.detail == "Unsupported tool: search_knowledge."
         })
         #expect(result.role == "tool" && result.toolName == action.name)
         #expect(result.content == "Relay could not verify this action. The error is available locally in Activity. Do not blindly retry a mutation.")

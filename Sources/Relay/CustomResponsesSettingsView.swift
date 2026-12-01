@@ -186,7 +186,7 @@ struct CustomResponsesSettingsView: View {
                             let displayedKey = keyDraft.displayedValue(
                                 for: store.configuration,
                                 typedBaseURL: baseURL,
-                                storeEpoch: store.customResponsesKeySaveEpoch
+                                storeEpoch: store.modelPreparationEpoch
                             )
                             let keyPrompt = isLoopbackEndpoint && selected?.requiresAPIKey != true
                                 ? "Optional local API key (stored in Keychain for this URL)"
@@ -200,7 +200,7 @@ struct CustomResponsesSettingsView: View {
                                             $0,
                                             for: store.configuration,
                                             typedBaseURL: baseURL,
-                                            storeEpoch: store.customResponsesKeySaveEpoch
+                                            storeEpoch: store.modelPreparationEpoch
                                         )
                                     }
                                 ),
@@ -225,7 +225,7 @@ struct CustomResponsesSettingsView: View {
                                               submitted,
                                               configuration: store.configuration,
                                               typedBaseURL: baseURL,
-                                              storeEpoch: store.customResponsesKeySaveEpoch
+                                              storeEpoch: store.modelPreparationEpoch
                                           ) else { return }
                                     if await store.replaceCustomResponsesKey(submitted.value, admission: admission),
                                        !Task.isCancelled, keyDraft.epoch == submitted.epoch {
@@ -241,7 +241,7 @@ struct CustomResponsesSettingsView: View {
                                     || keyDraft.submission(
                                         for: store.configuration,
                                         typedBaseURL: baseURL,
-                                        storeEpoch: store.customResponsesKeySaveEpoch
+                                        storeEpoch: store.modelPreparationEpoch
                                     ) == nil
                             )
 

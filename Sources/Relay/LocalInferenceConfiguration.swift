@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Settings may be incomplete while the user chooses a server model. A valid
@@ -54,6 +55,33 @@ nonisolated enum LocalInferenceIdentity: Equatable, Sendable {
 }
 
 extension ModelConfiguration {
+    /// An embedded package remains the same model when imported via a link or
+    /// when one of its roles uses a different compute backend.
+    func isSameActionModel(as other: Self) -> Bool {
+        switch (backend, other.backend) {
+        case (.liteRTLM, .liteRTLM):
+            guard modelPath.hasPrefix("/"), other.modelPath.hasPrefix("/") else { return false }
+            let lhs = URL(fileURLWithPath: modelPath).resolvingSymlinksInPath().standardizedFileURL
+            let rhs = URL(fileURLWithPath: other.modelPath).resolvingSymlinksInPath().standardizedFileURL
+            if lhs == rhs { return true }
+            var left = stat(), right = stat()
+            return stat(lhs.path, &left) == 0 && stat(rhs.path, &right) == 0
+                && left.st_dev == right.st_dev && left.st_ino == right.st_ino
+        case (.lmStudio, .lmStudio):
+            return lmStudio?.selection != nil && lmStudio == other.lmStudio
+        case (.customResponses, .lmStudio):
+            guard let responses = customResponses, let endpoint = responses.endpoint, endpoint.isLoopback,
+                  let local = other.lmStudio?.selection else { return false }
+            return endpoint.baseURL.host == local.endpoint.baseURL.host
+                && endpoint.baseURL.port == local.endpoint.port
+                && LMStudioProtocolID.same(responses.modelID, local.modelID)
+        case (.lmStudio, .customResponses):
+            return other.isSameActionModel(as: self)
+        default:
+            return false
+        }
+    }
+
     var effectiveClaudeCLI: ClaudeCLIConfiguration {
         claudeCLI ?? (try! ClaudeCLIConfiguration())
     }
@@ -102,7 +130,7 @@ extension ModelConfiguration {
     var localProviderName: String {
         switch backend {
         case .liteRTLM: "On this Mac"
-        case .lmStudio: "LM Studio"
+        case .lmStudio: "Local model server"
         case .openRouter: "OpenRouter"
         case .customResponses: "Responses API"
         case .claudeCLI: "Claude"
@@ -122,8 +150,8 @@ extension ModelConfiguration {
             if !model.isEmpty { return model }
             return modelPath.isEmpty ? "Choose a model" : URL(fileURLWithPath: modelPath).deletingPathExtension().lastPathComponent
         case .lmStudio:
-            guard let id = lmStudio?.modelID, !id.isEmpty else { return "LM Studio · choose a model" }
-            return id + " · LM Studio"
+            guard let id = lmStudio?.modelID, !id.isEmpty else { return "Local server · choose a model" }
+            return id + " · local server"
         case .openRouter:
             guard let id = openRouter?.modelID, !id.isEmpty else { return "OpenRouter · choose a model" }
             return id + " · OpenRouter"

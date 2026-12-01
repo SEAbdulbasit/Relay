@@ -33,8 +33,8 @@ final class AssistantStore {
     @ObservationIgnored private var draftRevision = 0
     private(set) var pendingReply: ConversationReplySelection?
     @ObservationIgnored private var replyPreparationRevision = 0
-    var configuration = ModelConfiguration() { didSet { customResponsesKeySaveTask?.task.cancel(); customResponsesKeySaveEpoch = UUID(); continuationScopeID = UUID(); invalidateExactUnsent() } }
-    @ObservationIgnored private(set) var customResponsesKeySaveEpoch = UUID()
+    var configuration = ModelConfiguration() { didSet { customResponsesKeySaveTask?.task.cancel(); modelPreparationEpoch = UUID(); continuationScopeID = UUID(); invalidateExactUnsent() } }
+    @ObservationIgnored private(set) var modelPreparationEpoch = UUID()
     @ObservationIgnored private var customResponsesKeySaveTask: (id: UUID, task: Task<Void, Error>)?
     var availableModels: [String] = []
     let knowledge: LocalKnowledge
@@ -44,6 +44,7 @@ final class AssistantStore {
     var knowledgeVault: KnowledgeVaultManager { .shared }
     let writingProfile: WritingProfile
     let draftModel: DraftModelPreferences
+    let actionModel: ActionModelPreferences
     let suggestions: ProactiveSuggestions
     let calendarSource = CalendarSource()
     let voice: LocalVoiceInput
@@ -65,7 +66,7 @@ final class AssistantStore {
     let textActionShortcuts: QuickTextActionShortcutsController
     let imageInspection = ImageInspectionController()
     let nativeSources: NativePersonalSources
-    let directMCP = DirectMCPConnector()
+    let directMCP: DirectMCPConnector
     var showImageInspection = false
     private(set) var nativeSourceRevision = 0 { didSet { invalidateExactUnsent() } }
     private var auxiliaryInferenceCount = 0
@@ -98,6 +99,9 @@ final class AssistantStore {
     }
     private(set) var autoApproveRoutineActions = false
     var workspaceActionsReady: Bool { workspaceUsesCodex || workspaceUsesCodexCLI || workspaceUsesClaude || actionsReady }
+    var workspacePlanningConfiguration: ModelConfiguration {
+        activeEffectiveConfiguration(usesCodexCLI: workspaceUsesCodex || workspaceUsesCodexCLI, usesClaude: workspaceUsesClaude)
+    }
     var workspaceProviderTitle: String {
         if workspaceUsesCodex { return "ChatGPT (Codex)" }
         if workspaceUsesCodexCLI { return "Codex CLI" }
@@ -157,6 +161,10 @@ final class AssistantStore {
     @ObservationIgnored private var actionModelIdentity: LocalInferenceIdentity?
     @ObservationIgnored private var modelMessages: [ModelMessage] = []
     @ObservationIgnored private var verifiedResults: [ToolResult] = []
+    @ObservationIgnored private var resultTaskID: UUID?
+    // Historical artifact links only. They carry no source contents, fresh
+    // verification, or permission to repeat an earlier write.
+    @ObservationIgnored private var earlierRunArtifactPaths: [String] = []
     @ObservationIgnored private var activeObjective = ""
     @ObservationIgnored private var directAttemptTaskID: UUID?
     @ObservationIgnored private var directKnownResult: ToolResult?
@@ -174,6 +182,9 @@ final class AssistantStore {
     @ObservationIgnored private let mcpTaskSources = MCPTaskResultSources()
     @ObservationIgnored private var ordinaryGoalCoverage: OrdinaryGoalCoverage?
     @ObservationIgnored private var multiAgentStepCheckpoint: MultiAgentStepCheckpoint?
+    @ObservationIgnored private let stepCheckpointArchive: MultiAgentCheckpointArchive
+    @ObservationIgnored private var schedulingRestoreID: UUID?
+    @ObservationIgnored private var activeRequestIsPlain = false
     @ObservationIgnored private let conversationHistory: AssistantConversationHistory
     @ObservationIgnored private var historyRestoreTask: Task<Void, Never>?
     @ObservationIgnored private var historyRestoreEpoch = 0
@@ -347,6 +358,9 @@ final class AssistantStore {
     var historyNotice: String?
     var canResumeCurrentTask: Bool {
         if exactRequiresNewInvocation { return exactDelivery?.state == .storagePending }
+        if restoredTaskNeedsNewInvocation {
+            return !isRunning && !isClearingConversation && schedulingRestoreID == nil && restorableSchedulingEntry != nil
+        }
         return [.stopped, .failed, .needsInput].contains(phase)
             && explicitlyDeclinedTaskID != nativeTaskID
             && !restoredTaskNeedsNewInvocation && !activeObjective.isEmpty && currentJournalRun != nil
@@ -367,6 +381,7 @@ final class AssistantStore {
     private static let historyRecoveryMessage = "Saved history could not be read safely. Its file is preserved and new changes are temporary. Restore the saved file, or explicitly start a new conversation to replace it."
     @ObservationIgnored private let persistenceURL: URL?
     @ObservationIgnored private var completeOverride: (([ModelMessage], [ToolDefinition], ModelConfiguration) async throws -> ModelReply)?
+    @ObservationIgnored private let taskToolSelectionEnabled: Bool
     @ObservationIgnored private var executeOverride: ((ToolCall) async throws -> ToolResult)?
     @ObservationIgnored private var executeFileReadOverride: ((ToolCall, FileReadExecutionScope) async throws -> ToolResult)?
     @ObservationIgnored private var executeFilenameSearchOverride: ((ToolCall, FilenameSearchExecutionScope) async throws -> ToolResult)?
@@ -375,6 +390,7 @@ final class AssistantStore {
     init(persistenceURL: URL? = AssistantStore.defaultStateURL,
          complete: (([ModelMessage], [ToolDefinition], ModelConfiguration) async throws -> ModelReply)? = nil,
          conversationHistory: AssistantConversationHistory? = nil,
+         directMCPConnector: DirectMCPConnector? = nil,
          continuationProofWorker: SelectedFileProofWorker? = nil,
          execute: ((ToolCall) async throws -> ToolResult)? = nil,
          executeFileRead: ((ToolCall, FileReadExecutionScope) async throws -> ToolResult)? = nil,
@@ -389,6 +405,7 @@ final class AssistantStore {
          semanticSearch: SemanticKnowledgeSearch? = nil,
          nativeSources: NativePersonalSources? = nil,
          modelClient: LocalModelClient? = nil,
+         actionModelClient: LocalModelClient? = nil,
          lmStudioClient: LMStudioClient? = nil,
          openRouterClient: OpenRouterClient? = nil,
          customResponsesClient: CustomResponsesClient? = nil,
@@ -401,9 +418,17 @@ final class AssistantStore {
          nativeTaskControl: NativeTaskControlDependencies.Make? = nil,
          exactUnsentReadAudit: NativeReadAudit? = nil,
          exactUnsentProcessStarted: (@Sendable (OwnedNativeComputerUseClient.ProcessStarted) throws -> Void)? = nil,
-         runBudgetFactory: @escaping () -> TaskRunBudget = { TaskRunBudget() }) {
+         runBudgetFactory: @escaping () -> TaskRunBudget = { TaskRunBudget() },
+         taskToolSelectionEnabled: Bool? = nil) {
         tools = MacTools(calendarWriteWorkflow: calendarWriteWorkflow)
-        model = LocalInferenceRouter(embedded: modelClient ?? LocalModelClient(), server: lmStudioClient ?? LMStudioClient(), openRouter: openRouterClient ?? OpenRouterClient(), customResponses: customResponsesClient ?? CustomResponsesClient(), visionProbeFactory: lmStudioVisionProbeFactory)
+        directMCP = directMCPConnector ?? DirectMCPConnector(actionLedgerURL: persistenceURL?.appendingPathExtension("mcp-effects-v1.json"))
+        stepCheckpointArchive = MultiAgentCheckpointArchive(url: persistenceURL?.appendingPathExtension("steps-v1.json"))
+        let actionModel = ActionModelPreferences(url: persistenceURL?.deletingLastPathComponent().appendingPathComponent("action-model.json"))
+        self.actionModel = actionModel
+        self.taskToolSelectionEnabled = taskToolSelectionEnabled ?? true
+        model = LocalInferenceRouter(embedded: modelClient ?? LocalModelClient(), server: lmStudioClient ?? LMStudioClient(),
+            openRouter: openRouterClient ?? OpenRouterClient(), customResponses: customResponsesClient ?? CustomResponsesClient(),
+            actionModel: actionModel, actionModelClient: actionModelClient ?? LocalModelClient(), visionProbeFactory: lmStudioVisionProbeFactory)
         let workspaceCodexClient = CodexCLIClient()
         self.workspaceCodexClient = workspaceCodexClient
         self.codexComplete = { messages, tools, proof in
@@ -558,6 +583,7 @@ final class AssistantStore {
             preparation.activateSavedPreference()
         } else if preparation.enabled { preparation.setEnabled(false) }
         globalStop.onStop = { [weak self] in self?.stop() }
+        actionModel.releaseRuntime = { [weak model] in model?.unloadActionModel() }
         quickText.generate = { [weak self] messages in
             guard let self else { throw CancellationError() }
             return try await self.auxiliaryText(messages)
@@ -959,6 +985,19 @@ final class AssistantStore {
         guard usesPrimaryPreferences, let data = try? JSONEncoder().encode(claudeConfiguration) else { return }
         UserDefaults.standard.set(data, forKey: "relay.claude.configuration.v1")
     }
+
+    func checkActionModel() async {
+        guard !isRunning, !isPreparingModel, !auxiliaryInferenceBusy,
+              !checkingCodex, !checkingClaude, !actionModel.checking else { return }
+        if actionModel.model?.isSameActionModel(as: workspacePlanningConfiguration) == true {
+            actionModel.rejectDuplicateWorkspaceModel()
+            return
+        }
+        do { try await model.checkActionModel() }
+        catch { /* The action-model preferences retain the scoped check failure. */ }
+    }
+
+    func cancelActionModelCheck() { model.cancelActionModelCheck() }
 
     func selectWorkspaceLocal() {
         guard !isRunning, !checkingCodex, !checkingClaude else { return }
@@ -1463,6 +1502,11 @@ final class AssistantStore {
             }
         } else {
             activeObjective = modelRequest
+            // A durable plan cannot recreate a selected app/window, attachment,
+            // quoted reply or a narrower native admission from goal text alone.
+            // Such tasks retain only their existing same-process checkpoint.
+            activeRequestIsPlain = nativeReadRestrictions == nil && reply == nil
+                && attachedInspectionImage == nil && windowObservation == nil && sidekickContext == nil
             activeRunUsesCodex = useWorkspaceProvider && workspaceUsesCodex
             activeRunUsesCodexCLI = useWorkspaceProvider && !workspaceUsesCodex && workspaceUsesCodexCLI
             activeRunUsesClaude = useWorkspaceProvider && !workspaceUsesCodex && !workspaceUsesCodexCLI && workspaceUsesClaude
@@ -1587,6 +1631,8 @@ final class AssistantStore {
                 }
                 return
             }
+            self.earlierRunArtifactPaths = self.taskArtifactPaths
+            self.resultTaskID = journalRun.relation.logicalTaskID
             self.verifiedResults = []
             if let attachedImage = self.pendingInlineInspectionImage {
                 self.pendingInlineInspectionImage = nil
@@ -2120,7 +2166,7 @@ final class AssistantStore {
             call: ToolCall, scope: MainAgentMCPTools.Scope) throws -> MCPTaskReadApproval {
             try scope.check()
             guard let grant = owner.mcpReviewGrant, grant.revision == owner.revision,
-                  grant.digest == MainAgentMCPTools.callDigest(call), call.name == MainAgentMCPTools.readName else {
+                  grant.digest == MainAgentMCPTools.callDigest(call), MainAgentMCPTools.reviewedNames.contains(call.name) else {
                 throw MainAgentMCPTools.Failure.unavailable
             }
             owner.mcpReviewGrant = nil
@@ -2315,9 +2361,11 @@ final class AssistantStore {
             ? [MainAgentSummaryTool.definition]
             : [MainAgentSummaryTool.definition, Self.summaryCurrentSourceAliasDefinition]
         let magicReplyDefinitions: [ToolDefinition] = supportsExtendedAgentTools ? [MagicReplyCoordinator.agentToolDefinition] : []
-        let localDefinitions = nativeTools + ConversationHistoryQueryTools.definitions + [MainAgentTextCorrectionTool.definition] + magicReplyDefinitions + summaryDefinitions + (directMCP.taskReadsEnabled ? MainAgentMCPTools.definitions : []) + (visualTarget == nil ? [] : [SidekickWindowText.definition])
+        let localDefinitions = nativeTools + ConversationHistoryQueryTools.definitions + [MainAgentTextCorrectionTool.definition] + magicReplyDefinitions + summaryDefinitions + (directMCP.taskReadsEnabled ? directMCP.taskToolDefinitions : []) + (visualTarget == nil ? [] : [SidekickWindowText.definition])
             + (nativeTask?.definitions ?? [])
-        let definitions = usesCodex ? CodexDevicePlanning.definitions + calendarDefinitions : localDefinitions
+        let availableDefinitions = usesCodex ? CodexDevicePlanning.definitions + calendarDefinitions : localDefinitions + TaskToolSelection.definitions
+        let skillCatalog = RelaySkillCatalog.loadDefault(includeLocalSkills: usesPrimaryPreferences && !usesCodex)
+        var taskTools = TaskToolSelection()
         var codexMessages = workspaceCodexHistory + [ModelMessage(role: "user", content: objective)]
         var codexFileProof: ModelInputSourceProof?
         var visualTextForRun: [Int: String] = [:]
@@ -2332,7 +2380,7 @@ final class AssistantStore {
             }
             return index
         }
-        let discoveryTools: Set<String> = ["list_apps", "list_files", "observe_app", "read_file", "read_calendar", "search_knowledge", "read_browser_page", "inspect_browser_tabs", "read_sidekick_window", NativeWindowReadTool.name, "prepare_mail_send", "search_files", "preview_file_move", "calculate", "search_history", "read_history", MainAgentTextCorrectionTool.name, MagicReplyCoordinator.agentToolDefinition.name, MainAgentSummaryTool.name, Self.summaryCurrentSourceAliasName, MainAgentMCPTools.catalogName, MainAgentMCPTools.readName]
+        let discoveryTools: Set<String> = Set(["list_apps", "list_files", "observe_app", "read_file", "read_calendar", "search_knowledge", "read_browser_page", "inspect_browser_tabs", "read_sidekick_window", NativeWindowReadTool.name, "prepare_mail_send", "search_files", "preview_file_move", "calculate", "search_history", "read_history", MainAgentTextCorrectionTool.name, MagicReplyCoordinator.agentToolDefinition.name, MainAgentSummaryTool.name, Self.summaryCurrentSourceAliasName, MainAgentMCPTools.catalogName, MainAgentMCPTools.readName]).union(TaskToolSelection.names)
         do {
             if !usesCodex, !usesCodexCLI, !usesClaude, !multiAgentEnabled, completeOverride == nil, let call = Self.directToolCall(objective) {
                 if directAttemptTaskID == nativeTaskID {
@@ -2372,6 +2420,11 @@ final class AssistantStore {
             while true {
                 try gate(expected)
                 try budget.check()
+                let definitions = taskToolSelectionEnabled && !usesCodex
+                    ? taskTools.selectedDefinitions(from: availableDefinitions, objective: objective,
+                        history: Array(modelMessages.dropFirst(activeContextStart)), hasSelectedFiles: !grants.isEmpty)
+                    : availableDefinitions
+                let workflowContext = usesCodex ? "" : taskTools.planningContext(catalog: skillCatalog, objective: objective)
                 phase = .thinking
                 let replyExecutionContext = multiAgentContinuationContext()
                 // Keep complete call/result pairs; never truncate the protocol history mid-tool.
@@ -2386,7 +2439,7 @@ final class AssistantStore {
                     ? "\nThe user is asking a general conversational or capability question. Answer directly and concisely in plain text without inspecting or acting on any open application windows."
                     : """
 
-                    Complete the current user request below, honoring its latest constraints. Discovery alone does not complete a requested action. Do not repeat a prior refusal or ask again for an ordinary already-authorized step.
+                    Complete the latest request; discovery alone is incomplete. Continue authorized steps without routine confirmation.
                     """
                 let nativeReadRecovery = nativeWindowReadFailed
                     ? "\nA visual window read failed in this run. For a named control, use observe_app on the same requested app. If the exact control is absent, report the blocker. Never substitute another control or repeat a failed visual read without new evidence."
@@ -2398,10 +2451,16 @@ final class AssistantStore {
                     if usesCodex {
                         selectedInputProof = codexFileProof
                         try gate(expected); try budget.check()
-                        proposed = try await codexComplete([ModelMessage(role: "system", content: CodexDevicePlanning.instructions + calendarWriteContext)] + context, definitions, selectedInputProof)
+                        let input = [ModelMessage(role: "system", content: CodexDevicePlanning.instructions + calendarWriteContext)] + context
+                        if let localProposal = try await model.proposeLocalAction(messages: input, tools: definitions,
+                            primary: effectiveConfiguration, sourceAuthorization: selectedInputProof?.validator) {
+                            proposed = localProposal
+                        } else { proposed = try await codexComplete(input, definitions, selectedInputProof) }
                         try await selectedInputProof?.validate()
+                        try gate(expected); try budget.check()
+                        if let route = model.lastPlanningRoute { record("Action model", route, "planning") }
                     } else {
-                        let system = ModelMessage(role: "system", content: systemPrompt + windowContext + sidekickPrompt + objectiveReminder + nativeReadRecovery + calendarWriteContext)
+                        let system = ModelMessage(role: "system", content: systemPrompt + windowContext + sidekickPrompt + objectiveReminder + nativeReadRecovery + calendarWriteContext + workflowContext)
                         let selected = effectiveConfiguration
                         let schemaBytes = selected.backend == .liteRTLM
                             ? try LocalModelClient.advertisedSchemaBytes(for: definitions)
@@ -2441,11 +2500,29 @@ final class AssistantStore {
                             }
                         }
                         let input = [groundedSystem] + window.messages
+                        let specialistRevision = actionModel.revision
                         do {
                             try await window.validate()
-                            if let completeOverride { proposed = try await completeOverride(input, definitions, selected) }
-                            else { proposed = try await model.complete(messages: input, tools: definitions,
-                                configuration: selected, sourceAuthorization: window.validate) }
+                            if let completeOverride {
+                                proposed = try await completeOverride(input, definitions, selected)
+                            } else if let specialist = actionModel.readyModel, activeRequestIsPlain,
+                                      journalRuns[expected]?.relation.cause == .newRequest,
+                                      modelMessages.last?.role == "user",
+                                      LMStudioProtocolID.same(modelMessages.last?.content ?? "", objective),
+                                      window.omittedMessages == 0, window.compactedMessages == 0, groundedSystem.content == system.content,
+                                      let plan = IndependentActionPlan.make(messages: window.messages, available: definitions, grants: grants),
+                                      let pair = try await model.proposeIndependentActions(plan: plan,
+                                          system: ModelMessage(role: "system", content: FastActionModelPolicy.toolCallingPreamble),
+                                          configuration: selected, sourceAuthorization: window.validate) {
+                                try await window.validate()
+                                guard actionModel.revision == specialistRevision else { throw CancellationError() }
+                                proposed = pair
+                                record("Parallel inference", "\(selected.localModelDisplayName) proposed \(plan.lanes[0].expectedCall.name). \(specialist.localModelDisplayName) proposed \(plan.lanes[1].expectedCall.name). Both proposals matched the request.", "planning")
+                            } else {
+                                proposed = try await model.complete(messages: input, tools: definitions,
+                                    configuration: selected, sourceAuthorization: window.validate)
+                                if let route = model.lastPlanningRoute { record("Action model", route, "planning") }
+                            }
                         } catch {
                             handleClaudeInferenceError(error)
                             handleCodexCLIInferenceError(error)
@@ -2652,8 +2729,8 @@ final class AssistantStore {
                     let evidence: String
                     if attemptedActions == 0 { evidence = "" }
                     else { evidence = verifiedResults.isEmpty ? "No action outcome was independently verified." : "Checked by Relay:\n" + verifiedResults.map { "• \($0.summary) — \($0.evidence)" }.joined(separator: "\n") }
-                    appendVisibleMessage(ChatMessage(role: "assistant", text: (text.isEmpty ? "The model returned no answer. Try a more specific request or switch models." : text) + (evidence.isEmpty ? "" : "\n\n" + evidence),
-                                                artifacts: verifiedResults.compactMap(\.artifactPath)), for: expected)
+                    appendVisibleMessage(ChatMessage(role: "assistant", text: (text.isEmpty ? "The model returned no answer. Try a more specific request or switch models." : text) + (evidence.isEmpty ? "" : "\n\n" + evidence) + earlierArtifactSummary,
+                                                artifacts: taskArtifactPaths), for: expected)
                     // Finishing a model turn is not independent proof of every requested outcome.
                     let unresolved = recovery.hasUnresolvedErrors || goalCoverage.unverifiedCount > 0
                     phase = unresolved ? .needsInput : .idle
@@ -2687,6 +2764,7 @@ final class AssistantStore {
                     defer { if let readAttempt { recovery.discardWindowReadAttempt(readAttempt) } }
                     do {
                         try gate(expected)
+                        try ToolPolicy.validate(call, against: definitions)
                         if DesktopActionBatch.invalidatesReferences(call) { actionReadbacks.removeAll() }
                         if usesCodex, !CodexDevicePlanning.allows(call.name) {
                             throw RelayError.message("This tool is available with the configured model route, not Codex.")
@@ -2711,7 +2789,7 @@ final class AssistantStore {
                             try ToolPolicy.validate(call, against: definitions)
                             mcpScope = makeMCPTaskScope(proposalID: acceptedProposalID, run: originalCallRun,
                                 revision: expected, context: replyExecutionContext, budget: budget)
-                            if call.name == MainAgentMCPTools.readName, let mcpScope {
+                            if MainAgentMCPTools.reviewedNames.contains(call.name), let mcpScope {
                                 mcpPrepared = try await directMCP.prepareTaskRead(call: call, scope: mcpScope, inputProof: replyInputProof)
                                 try gate(expected); try budget.check(); try mcpScope.check()
                             }
@@ -2778,7 +2856,11 @@ final class AssistantStore {
                         } else {
                         actualResult = try await checkpointed(call, proposalID: acceptedProposalID, revision: expected, budget: budget,
                             admitAction: replyInputProof?.validator, fileReadScope: fileScope, filenameSearchScope: searchScope, calendarReadScope: calendarScope, mcpContext: mcpScope?.context, action: { [self] in
-                        if MainAgentMCPTools.names.contains(call.name) {
+                        if TaskToolSelection.names.contains(call.name) {
+                            guard !usesCodex else { throw RelayError.message("Workflow discovery requires the configured model route.") }
+                            try ToolPolicy.validate(call, against: definitions)
+                            return try taskTools.execute(call, available: availableDefinitions, catalog: skillCatalog)
+                        } else if MainAgentMCPTools.names.contains(call.name) {
                             guard let mcpScope else { throw MainAgentMCPTools.Failure.unavailable }
                             if call.name == MainAgentMCPTools.catalogName {
                                 return try await directMCP.taskCatalog(call: call, scope: mcpScope, inputProof: replyInputProof)
@@ -2883,6 +2965,9 @@ final class AssistantStore {
                                         revision: expected, scope: calendarScope, inputProof: replyInputProof, budget: budget)
                                     : (result: actualResult, proof: Optional<ModelInputSourceProof>.none)
                         let result = publication.result
+                        if result.verified, publication.proof != nil, let mcpScope {
+                            try goalCoverage.supersedeVerifiedMCPPreparation(call: call, result: result, scope: mcpScope)
+                        }
                         record(call.name, "\(result.summary)\nEvidence: \(result.evidence)", result.verified ? "verified" : "effect uncertain")
                         let output = Self.toolFeedback(result)
                         let cloudOutput: String?
@@ -2936,8 +3021,9 @@ final class AssistantStore {
                         if let readbackScope { actionReadbacks.append((readbackScope, call, operationKey, UUID(), replyInputProof)) }
                         if call.name == "read_browser_page", result.verified { browserReadSucceeded = true }
                         if result.verified {
+                            if !TaskToolSelection.names.contains(call.name) {
                             verifiedResults.append(MainAgentMCPTools.names.contains(call.name)
-                                ? ToolResult(summary: "Listed MCP catalog metadata.", evidence: "No remote action or user goal was verified.", verified: true)
+                                ? MainAgentMCPTools.fact(result)
                                 : ConversationHistoryQueryTools.names.contains(call.name)
                                 ? ToolResult(summary: "Read eligible saved conversation data.",
                                     evidence: "Earlier messages were quoted as history; no computer action was authorized.", verified: true)
@@ -2948,6 +3034,7 @@ final class AssistantStore {
                                 : call.name == "list_apps"
                                     ? ToolResult(summary: result.summary, evidence: "Checked running applications.", verified: true)
                                     : result)
+                            }
                             recovery.recordVerifiedSuccess(recoveryKey)
                         } else if preciseRead != nil { try recovery.recordFailure(recoveryKey) }
                         else {
@@ -3054,7 +3141,7 @@ final class AssistantStore {
                 if !usesCodex, !usesCodexCLI, !usesClaude, !actionsReady { modelStatus = "Model not ready — check Settings" }
                 if historyFailure != nil { reportHistoryFailure(error) } else { errorMessage = error.localizedDescription }
                 let detail = historyFailure == nil ? error.localizedDescription : "Conversation changes could not be saved; further actions are stopped."
-                appendVisibleMessage(ChatMessage(role: "assistant", text: "I couldn’t finish the remaining steps: \(detail)\n\n\(interruptedOutcomeSummary)\nInspect uncertain effects before retrying.", artifacts: verifiedResults.compactMap(\.artifactPath)), for: expected)
+                appendVisibleMessage(ChatMessage(role: "assistant", text: "I couldn’t finish the remaining steps: \(detail)\n\n\(interruptedOutcomeSummary)\nInspect uncertain effects before retrying.", artifacts: taskArtifactPaths), for: expected)
             }
         }
         persist()
@@ -3078,6 +3165,12 @@ final class AssistantStore {
         let logicalTaskID = nativeTaskID
         let stepContext = multiAgentContinuationContext()
         let stepCheckpoint = multiAgentStepCheckpoint
+        if activeRequestIsPlain, let stepCheckpoint, let run = journalRuns[expected] {
+            let threadID = activeThreadID, archive = stepCheckpointArchive
+            stepCheckpoint.persistSnapshot = { snapshot in
+                try archive.save(snapshot: snapshot, goal: objective, threadID: threadID, runID: run.taskID)
+            }
+        } else { stepCheckpoint?.persistSnapshot = nil }
         activeAgentRole = .planner
         currentPlanSteps = []
         agentActivities = []
@@ -3328,8 +3421,9 @@ final class AssistantStore {
             } else {
                 evidence = "Checked by Relay:\n" + result.verifiedResults.map { "• \($0.summary) — \($0.evidence)" }.joined(separator: "\n")
             }
-            let finalText = result.content + (evidence.isEmpty ? "" : "\n\n" + evidence)
-            appendVisibleMessage(ChatMessage(role: "assistant", text: finalText, artifacts: result.artifacts), for: expected)
+            let finalText = result.content + (evidence.isEmpty ? "" : "\n\n" + evidence) + earlierArtifactSummary
+            appendVisibleMessage(ChatMessage(role: "assistant", text: finalText,
+                                            artifacts: Self.uniqueArtifactPaths(earlierRunArtifactPaths + result.artifacts)), for: expected)
             phase = result.isSuccess ? .idle : .needsInput
             activeAgentRole = nil
             persist()
@@ -3354,7 +3448,7 @@ final class AssistantStore {
                 if !actionsReady { modelStatus = "Model not ready — check Settings" }
                 if historyFailure != nil { reportHistoryFailure(error) } else { errorMessage = error.localizedDescription }
                 let detail = historyFailure == nil ? error.localizedDescription : "Conversation changes could not be saved; further actions are stopped."
-                appendVisibleMessage(ChatMessage(role: "assistant", text: "I couldn’t finish the remaining steps: \(detail)\n\n\(interruptedOutcomeSummary)\nInspect uncertain effects before retrying.", artifacts: verifiedResults.compactMap(\.artifactPath)), for: expected)
+                appendVisibleMessage(ChatMessage(role: "assistant", text: "I couldn’t finish the remaining steps: \(detail)\n\n\(interruptedOutcomeSummary)\nInspect uncertain effects before retrying.", artifacts: taskArtifactPaths), for: expected)
             }
             activeAgentRole = nil
             persist()
@@ -3370,12 +3464,32 @@ final class AssistantStore {
         }
     }
 
+    private static func uniqueArtifactPaths(_ paths: [String]) -> [String] {
+        var seen = Set<Data>()
+        // Keep the latest links bounded to the visible-history export limit.
+        return Array(paths.reversed().filter { seen.insert(Data($0.utf8)).inserted }.prefix(100).reversed())
+    }
+
+    private var taskArtifactPaths: [String] {
+        guard resultTaskID == nativeTaskID else { return [] }
+        return Self.uniqueArtifactPaths(earlierRunArtifactPaths + verifiedResults.compactMap(\.artifactPath))
+    }
+
+    private var earlierArtifactSummary: String {
+        guard resultTaskID == nativeTaskID, !earlierRunArtifactPaths.isEmpty else { return "" }
+        let names = earlierRunArtifactPaths.suffix(5).map {
+            "• " + MacTools.boundedText(URL(fileURLWithPath: $0).lastPathComponent, utf8Limit: 200)
+        }
+        return "\n\nSaved earlier in this task (not rechecked):\n" + names.joined(separator: "\n")
+    }
+
     private var interruptedOutcomeSummary: String {
-        guard !verifiedResults.isEmpty else { return "No outcome was independently verified in this run. Completed local Activity is preserved." }
+        guard resultTaskID == nativeTaskID else { return "No outcome was independently verified in this task." }
+        guard !verifiedResults.isEmpty else { return "No outcome was independently verified in this run. Completed local Activity is preserved." + earlierArtifactSummary }
         let rows = verifiedResults.suffix(5).map { result in
             "• " + MacTools.boundedText(result.summary, utf8Limit: 1_500) + "\nEvidence: " + MacTools.boundedText(result.evidence, utf8Limit: 500)
         }
-        return "Checked before interruption (partial work; this does not certify the whole task):\n" + rows.joined(separator: "\n\n") + "\nFull tool output remains in Activity."
+        return "Checked before interruption (partial work; this does not certify the whole task):\n" + rows.joined(separator: "\n\n") + "\nFull tool output remains in Activity." + earlierArtifactSummary
     }
 
     private var currentContext: [ModelMessage] {
@@ -3413,6 +3527,7 @@ final class AssistantStore {
     }
 
     func stop(cancelScheduledPreparation: Bool = true) {
+        if schedulingRestoreID != nil { schedulingRestoreID = nil; task?.cancel() }
         // Dictation is an independent capture. Cancelling it must not turn a
         // completed conversation into a stopped, resumable execution or revoke
         // the recovery state of an already failed task.
@@ -3424,7 +3539,7 @@ final class AssistantStore {
         }
         replyPreparationRevision &+= 1
         customResponsesKeySaveTask?.task.cancel()
-        customResponsesKeySaveEpoch = UUID()
+        modelPreparationEpoch = UUID()
         mainSummarySources = nil
         let hadExact = exactDelivery != nil
         let beforeExactRetirement = revision
@@ -3500,7 +3615,7 @@ final class AssistantStore {
         phase = .stopped
         interruptPlanProgress(as: .stopped)
         record("Stopped", "New dispatch is blocked. An in-flight operation may finish; its known or uncertain effects will be reported. Stopping does not undo changes.", "stopped")
-        appendVisibleMessage(ChatMessage(role: "assistant", text: "Stopped. No new actions will start. An in-flight action may finish; stopping does not undo changes.\n\n\(interruptedOutcomeSummary)"), run: stoppedJournalRun)
+        appendVisibleMessage(ChatMessage(role: "assistant", text: "Stopped. No new actions will start. An in-flight action may finish; stopping does not undo changes.\n\n\(interruptedOutcomeSummary)", artifacts: taskArtifactPaths), run: stoppedJournalRun)
         if !isRestoringThreadSnapshot && !messages.isEmpty {
             syncActiveThreadSnapshot(immediate: true)
         }
@@ -3526,8 +3641,8 @@ final class AssistantStore {
             errorMessage = "Start a fresh exact-text request from the original app. The previous operation will not be repeated."
             return
         }
-        guard !restoredTaskNeedsNewInvocation else {
-            errorMessage = "This earlier task's original app scope cannot be restored safely. Start a fresh task; no saved action will be replayed."
+        if restoredTaskNeedsNewInvocation {
+            restoreStepSchedulingForContinue()
             return
         }
         guard explicitlyDeclinedTaskID != nativeTaskID else {
@@ -3554,6 +3669,75 @@ final class AssistantStore {
         speechDiagnostic.stop()
         modelMessages.append(ModelMessage(role: "user", content: "Continue the task only after freshly observing app/file state and reconciling uncertain effects. Do not replay unfinished mutations blindly."))
         beginRun()
+    }
+
+    /// Restores only scheduling metadata after an explicit Continue. Current
+    /// source epochs and a new journal attempt supply all execution authority.
+    private var restorableSchedulingEntry: MultiAgentCheckpointArchive.Entry? {
+        guard ![LocalBackend.codexCLI, .claudeCLI].contains(configuration.backend),
+              let entry = stepCheckpointArchive.entry(for: activeThreadID),
+              threadArchive.journalRunIDs(for: activeThreadID).contains(entry.runID),
+              !entry.snapshot.stage.hasPrefix("declined"),
+              messages.last(where: { $0.role == "user" })?.text.utf8.elementsEqual(entry.goal.utf8) == true else { return nil }
+        return entry
+    }
+
+    private func restoreStepSchedulingForContinue() {
+        guard !isRunning, !isClearingConversation, !voice.isBusy, !checkingCodex, !checkingClaude,
+              schedulingRestoreID == nil, interactiveSessionActive,
+              let entry = restorableSchedulingEntry else {
+            errorMessage = "This earlier task has no recoverable scheduling checkpoint for the current model and conversation. Start a fresh task; saved actions and approvals will not be replayed."
+            return
+        }
+        let id = UUID(), expected = revision, threadID = activeThreadID, selected = configuration
+        let scope = continuationScopeID, sourceRevision = nativeSourceRevision
+        let previous = task
+        schedulingRestoreID = id
+        task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer { if self.schedulingRestoreID == id { self.schedulingRestoreID = nil } }
+            do {
+                let predecessor = try await self.conversationHistory.recoverSchedulingPredecessor(entry,
+                    threadRunIDs: self.threadArchive.journalRunIDs(for: threadID))
+                try Task.checkCancellation()
+                guard self.schedulingRestoreID == id, self.revision == expected, self.activeThreadID == threadID,
+                      self.configuration == selected, self.continuationScopeID == scope,
+                      self.nativeSourceRevision == sourceRevision, self.interactiveSessionActive,
+                      !self.isClearingConversation, self.restoredTaskNeedsNewInvocation,
+                      self.restorableSchedulingEntry?.runID == entry.runID else { throw CancellationError() }
+                self.nativeTaskID = entry.snapshot.logicalTaskID
+                self.continuationScopeID = UUID()
+                self.multiAgentContinuation.startTask(self.nativeTaskID)
+                self.localHistorySources.reset(); self.fileReadSources.reset(); self.filenameSearchSources.reset()
+                self.calendarReadSources.reset(); self.mcpTaskSources.reset()
+                self.multiAgentStepCheckpoint = try MultiAgentStepCheckpoint(restoring: entry.snapshot,
+                    goal: entry.goal, context: self.multiAgentContinuationContext())
+                self.activeObjective = entry.goal
+                self.currentJournalRun = predecessor
+                self.activeRunUsesCodex = false; self.activeRunUsesCodexCLI = false; self.activeRunUsesClaude = false
+                self.multiAgentEnabled = true
+                self.activeRequestIsPlain = true
+                self.ordinaryGoalCoverage = OrdinaryGoalCoverage(logicalTaskID: self.nativeTaskID)
+                let taskID = self.nativeTaskID
+                self.nativeTaskReadAuthority = .localUserInvocation(taskID: taskID,
+                    taskIsCurrent: { [weak self] in self?.nativeTaskID == taskID && self?.interactiveSessionActive == true })
+                self.modelMessages = []; self.workspaceCodexHistory = []
+                self.activeContextStart = 0; self.pendingContextReset = nil
+                self.activeWindowObservation = nil; self.activeSidekickContext = nil; self.pendingInlineInspectionImage = nil
+                self.currentPlanSteps = []; self.currentPlanProgress = []
+                self.explicitlyDeclinedTaskID = nil
+                self.restoredTaskNeedsNewInvocation = false
+                self.schedulingRestoreID = nil
+                self.phase = .stopped
+                self.resume()
+            } catch is CancellationError { return }
+            catch {
+                guard self.schedulingRestoreID == id, self.revision == expected, self.activeThreadID == threadID else { return }
+                self.phase = .needsInput
+                self.errorMessage = "The saved plan could not be continued: \(error.localizedDescription)"
+            }
+        }
     }
     private func reconcileUnansweredTools() {
         var awaiting: [ToolCall] = []
@@ -3605,7 +3789,7 @@ final class AssistantStore {
         resolveReview(false)
     }
     private func resolveReview(_ approved: Bool) {
-        if approved, let review = pendingReview, review.call.name == MainAgentMCPTools.readName,
+        if approved, let review = pendingReview, MainAgentMCPTools.reviewedNames.contains(review.call.name),
            review.revision == revision, phase == .awaitingReview, review.canApprove {
             mcpReviewGrant = (review.id, MainAgentMCPTools.callDigest(review.call), review.revision)
         } else { mcpReviewGrant = nil }
@@ -4054,6 +4238,7 @@ final class AssistantStore {
         currentPlanSteps = []; currentPlanProgress = []
         ordinaryGoalCoverage = nil
         multiAgentStepCheckpoint = nil
+        activeRequestIsPlain = false
         tools.invalidateApprovals()
         selectionNotice = reason + " Visible conversation and Activity remain in local history; start a new request or clear history separately."
         persist()
@@ -4224,7 +4409,7 @@ final class AssistantStore {
               configuration.customResponses?.endpoint != nil else { return nil }
         return CustomResponsesKeySaveAdmission(
             configuration: configuration,
-            epoch: customResponsesKeySaveEpoch,
+            epoch: modelPreparationEpoch,
             revision: revision
         )
     }
@@ -4236,7 +4421,7 @@ final class AssistantStore {
             guard CustomResponsesKeyDraft.isBaseURLApplied(typedBaseURL, to: configuration) else { return false }
         }
         return configuration == admission.configuration
-            && customResponsesKeySaveEpoch == admission.epoch
+            && modelPreparationEpoch == admission.epoch
             && revision == admission.revision
             && configuration.backend == .customResponses
             && !isPreparingModel && !checkingCodex && !isClearingConversation
@@ -4275,20 +4460,20 @@ final class AssistantStore {
         expectedEpoch: UUID? = nil,
         expectedRevision: Int? = nil
     ) async -> Bool {
-        let requiredEpoch = expectedEpoch ?? customResponsesKeySaveEpoch
+        let requiredEpoch = expectedEpoch ?? modelPreparationEpoch
         let requiredRevision = expectedRevision ?? revision
         guard !Task.isCancelled,
               configuration == expectedConfiguration,
-              customResponsesKeySaveEpoch == requiredEpoch,
+              modelPreparationEpoch == requiredEpoch,
               revision == requiredRevision,
               configuration.backend == .customResponses, !isPreparingModel, !checkingCodex, !isClearingConversation,
               let current = expectedConfiguration.customResponses, let endpoint = current.endpoint else { return false }
         stop(); isPreparingModel = true
-        let expectedRevision = revision, epoch = customResponsesKeySaveEpoch
+        let expectedRevision = revision, epoch = modelPreparationEpoch
         let validate: @MainActor @Sendable () throws -> Void = { [weak self] in
             try Task.checkCancellation()
             guard let self, self.configuration == expectedConfiguration,
-                  self.customResponsesKeySaveEpoch == epoch, self.revision == expectedRevision,
+                  self.modelPreparationEpoch == epoch, self.revision == expectedRevision,
                   !self.isClearingConversation, !self.checkingCodex else { throw CancellationError() }
         }
         defer { isPreparingModel = false }
@@ -4313,7 +4498,7 @@ final class AssistantStore {
             // Never overwrite the replacement selection/status with a late
             // custody result. A started original-endpoint save is not undone.
             guard !Task.isCancelled, configuration == expectedConfiguration,
-                  customResponsesKeySaveEpoch == epoch, revision == expectedRevision else { return false }
+                  modelPreparationEpoch == epoch, revision == expectedRevision else { return false }
             errorMessage = (error as? CustomResponsesFailure ?? .keychainFailure(-1)).localizedDescription
             return false
         }
@@ -4479,6 +4664,7 @@ final class AssistantStore {
             do {
                 await self.historyRestoreTask?.value
                 try await self.conversationHistory.clear()
+                try self.stepCheckpointArchive.resetForConversationReset()
             } catch {
                 self.reportHistoryFailure(error)
                 self.isClearingConversation = false
@@ -4493,11 +4679,14 @@ final class AssistantStore {
             self.modelMessages = []; self.localHistorySources.reset(); self.fileReadSources.reset(); self.filenameSearchSources.reset(); self.calendarReadSources.reset(); self.mcpTaskSources.reset()
             self.activity = []
             self.verifiedResults = []
+            self.earlierRunArtifactPaths = []
+            self.resultTaskID = nil
             self.activeObjective = ""
             self.nativeTaskReadAuthority = nil; self.nativeTaskID = UUID()
             self.ordinaryGoalCoverage = nil
             self.multiAgentContinuation.startTask(nil)
             self.multiAgentStepCheckpoint = nil
+            self.activeRequestIsPlain = false
             self.activeContextStart = 0
             self.pendingContextReset = nil
             self.errorMessage = nil
@@ -4711,7 +4900,9 @@ final class AssistantStore {
     }
     #endif
     func waitForConversationTaskToSettle() async {
+        let restoringScheduling = schedulingRestoreID != nil
         await task?.value
+        if restoringScheduling { await task?.value }
         await conversationResetTask?.value
         await historyRestoreTask?.value
         await exactDrainTask?.value
@@ -4842,6 +5033,10 @@ final class AssistantStore {
                     if exact.budget != nil { try acknowledgeExactDelivery(exact) }
                     continue
                 }
+                if currentJournalRun?.taskID == submission.runID, currentJournalRun?.relation.cause == .newRequest,
+                   stepCheckpointArchive.entry(for: activeThreadID) != nil {
+                    try stepCheckpointArchive.remove(threadID: activeThreadID)
+                }
                 if case let .workspace(capturedRevision) = submission.origin,
                    capturedRevision == draftRevision, currentJournalRun?.taskID == submission.runID,
                    draft.utf8.elementsEqual(submission.ticket.text.utf8) {
@@ -4889,7 +5084,7 @@ final class AssistantStore {
         do {
             try await flushVisibleHistory()
             return try await conversationHistory.perform(call, proposalID: proposalID, run: run,
-                journalEffect: (["search_files", "read_calendar"].contains(call.name) || call.name == MainAgentMCPTools.catalogName || ConversationHistoryQueryTools.names.contains(call.name) || call.name == MainAgentTextCorrectionTool.name || call.name == MainAgentSummaryTool.name) ? .readOnly : .unknown, validate: { [weak self] in
+                journalEffect: (["search_files", "read_calendar"].contains(call.name) || TaskToolSelection.names.contains(call.name) || call.name == MainAgentMCPTools.catalogName || ConversationHistoryQueryTools.names.contains(call.name) || call.name == MainAgentTextCorrectionTool.name || call.name == MainAgentSummaryTool.name) ? .readOnly : .unknown, validate: { [weak self] in
                 guard let self else { throw CancellationError() }
                 try self.gate(expected); try budget.check()
                 if let fileReadScope {
@@ -5003,6 +5198,7 @@ final class AssistantStore {
         let repair = historyRepairContext()
         try await conversationHistory.retryResultSaves()
         try await flushVisibleHistory()
+        try multiAgentStepCheckpoint?.retrySnapshotSave()
         if finishHistoryRepair(repair) { multiAgentContinuation.storageRepaired(for: repair.logicalTaskID) }
     }
     private func historyRepairContext() -> HistoryRepairContext {
@@ -5495,11 +5691,17 @@ final class AssistantStore {
         await proactiveEngine.cancelAndDrain()
         await welcomeKeepsake.cancelAndDrain()
 
+        model.unloadActionModel()
+        await model.drain()
+        do { try actionModel.resetForFactoryReset() }
+        catch { errorMessage = error.localizedDescription; return }
+
         proactiveEngine.resetAll()
         welcomeKeepsake.reset()
         knowledgeSharing.stop()
         await HostedKnowledgeMirror.shared.disable()
         directMCP.disconnect()
+        await directMCP.drain()
         directMCP.oauthManager.removeAll()
         nativeSources.liveSources.resetAll()
         for kind in NativePersonalSourceKind.allCases {
@@ -5516,6 +5718,8 @@ final class AssistantStore {
         suggestions.clearSnoozes()
         writingProfile.clear()
         draftModel.resetAll()
+        do { try stepCheckpointArchive.resetForConversationReset() }
+        catch { errorMessage = error.localizedDescription }
         _ = MagicReplyKeychain.destroyAllKeys()
         PhysicalNotchTap.shared.stop()
         NotchPreferences.resetAll()
@@ -5583,6 +5787,7 @@ final class AssistantStore {
         knowledgeSharing.stop()
         await HostedKnowledgeMirror.shared.disable()
         directMCP.disconnect()
+        await directMCP.drain()
         directMCP.oauthManager.removeAll()
         model.unload()
         await model.drain()
@@ -5764,6 +5969,7 @@ final class AssistantStore {
         errorMessage = nil
         phase = .idle
         restoredTaskNeedsNewInvocation = true
+        activeRequestIsPlain = false
         localHistorySources.reset()
         fileReadSources.reset()
         filenameSearchSources.reset()
@@ -5807,6 +6013,8 @@ final class AssistantStore {
 
     func deleteThread(_ threadID: UUID) {
         guard !isRunning, !isClearingConversation else { return }
+        do { if stepCheckpointArchive.entry(for: threadID) != nil { try stepCheckpointArchive.remove(threadID: threadID) } }
+        catch { errorMessage = error.localizedDescription; return }
         guard threadArchive.deleteThread(id: threadID) else {
             errorMessage = threadArchive.persistenceError ?? "The conversation could not be moved to Trash."
             return
@@ -6012,6 +6220,10 @@ final class WorkspaceThreadArchive {
 
     func bindJournalRun(_ runID: UUID, to threadID: UUID) throws {
         try recovery.bind(runID: runID, to: threadID)
+    }
+
+    func journalRunIDs(for threadID: UUID) -> Set<UUID> {
+        Set(recovery.state.runOwners.compactMap { $0.value == threadID ? $0.key : nil })
     }
 
     func thread(for id: UUID) -> SavedConversationThread? {

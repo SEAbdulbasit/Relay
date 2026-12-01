@@ -62,7 +62,8 @@ public final class Conversation: Sendable {
 
   private let handle: CConversationHandle?
   private let toolManager: ToolManager
-  private let automaticToolCalling: Bool
+  // Relay patch: the callback must honor the same execution policy as sendMessage.
+  fileprivate let automaticToolCalling: Bool
   private let engine: Engine
   private let enableResponseFormat: Bool
   private let visualTokenBudget: Int32?
@@ -361,7 +362,14 @@ public final class Conversation: Sendable {
     thinkingConfig: ThinkingConfig? = nil,
     responseFormat: ResponseFormat? = nil
   ) -> AsyncThrowingStream<Message, Error> {
-    return AsyncThrowingStream { continuation in
+    // Relay patch: manual mode has a bounded delivery queue. Slow/cancelled
+    // consumers fail closed instead of dropping a structured request silently.
+    return AsyncThrowingStream(bufferingPolicy: automaticToolCalling ? .unbounded : .bufferingOldest(32)) { continuation in
+      if !automaticToolCalling {
+        continuation.onTermination = { [weak self] termination in
+          if case .cancelled = termination { try? self?.cancel() }
+        }
+      }
       do {
         if responseFormat != nil && !enableResponseFormat {
           throw LiteRTLMError.conversation(.responseFormatNotEnabled)
@@ -746,6 +754,11 @@ public final class Conversation: Sendable {
     let conversation: Conversation
     var toolCallCount: Int = 0
     var pendingToolCalls: [[String: Any]] = []
+    // Relay patch: manual mode never passes tool requests to handleToolCalls.
+    var manualStream = RelayManualToolStream()
+    // Callback-owned only: a decode/delivery failure ends Swift publication,
+    // but its C userData retain remains alive through the native final callback.
+    var manualStreamFailed = false
     let repetitionPenaltyConfig: RepetitionPenaltyConfig?
     let noRepeatNgramConfig: NoRepeatNgramConfig?
     let suppressTokensConfig: SuppressTokensConfig?
@@ -784,6 +797,11 @@ private func streamCallback(
   let isFinal = litert_lm_stream_chunk_is_final(chunk)
   let errorMessage = litert_lm_stream_chunk_get_error(chunk)
 
+  if !context.conversation.automaticToolCalling && context.manualStreamFailed {
+    if isFinal { Unmanaged<Conversation.StreamContext>.fromOpaque(userData).release() }
+    return
+  }
+
   if let errorMessage = errorMessage {
     let errorString = String(cString: errorMessage)
     let error = LiteRTLMError.conversation(.invalidResponse(errorString))
@@ -796,29 +814,50 @@ private func streamCallback(
   if let responseJson = litert_lm_stream_chunk_get_text(chunk) {
     let responseString = String(cString: responseJson)
     do {
-      guard let responseData = responseString.data(using: .utf8),
-        let jsonObject = try JSONSerialization.jsonObject(with: responseData) as? [String: Any]
-      else {
-        throw LiteRTLMError.conversation(.invalidJson("Invalid JSON chunk"))
-      }
-
-      if let toolCalls = jsonObject["tool_calls"] as? [[String: Any]] {
-        context.pendingToolCalls.append(contentsOf: toolCalls)
-      }
-
-      if jsonObject["content"] != nil || jsonObject["channels"] != nil {
-        let message = try Conversation.jsonToMessage(responseString)
-        context.continuation.yield(message)
+      if !context.conversation.automaticToolCalling {
+        if let message = try context.manualStream.receive(responseString) {
+          try RelayManualToolStream.yield(message, to: context.continuation)
+        }
+      } else {
+        guard let responseData = responseString.data(using: .utf8),
+          let jsonObject = try JSONSerialization.jsonObject(with: responseData) as? [String: Any]
+        else {
+          throw LiteRTLMError.conversation(.invalidJson("Invalid JSON chunk"))
+        }
+        if let toolCalls = jsonObject["tool_calls"] as? [[String: Any]] {
+          context.pendingToolCalls.append(contentsOf: toolCalls)
+        }
+        if jsonObject["content"] != nil || jsonObject["channels"] != nil {
+          let message = try Conversation.jsonToMessage(responseString)
+          context.continuation.yield(message)
+        }
       }
     } catch {
       logger.error("Failed to parse response JSON: \(error.localizedDescription)")
       context.continuation.finish(throwing: error)
-      Unmanaged<Conversation.StreamContext>.fromOpaque(userData).release()
+      if !context.conversation.automaticToolCalling {
+        context.manualStreamFailed = true
+        // Non-final failures must not free C userData: native generation still
+        // owns callbacks. Its terminal event releases the one retained context.
+        if isFinal { Unmanaged<Conversation.StreamContext>.fromOpaque(userData).release() }
+      } else {
+        Unmanaged<Conversation.StreamContext>.fromOpaque(userData).release()
+      }
       return
     }
   }
 
   if isFinal {
+    // Relay patch: publish complete proposals and settle this native stream.
+    // This return precedes every automatic execution/recursion path below.
+    if !context.conversation.automaticToolCalling {
+      do {
+        if let calls = try context.manualStream.finish() { try RelayManualToolStream.yield(calls, to: context.continuation) }
+        context.continuation.finish()
+      } catch { context.continuation.finish(throwing: error) }
+      Unmanaged<Conversation.StreamContext>.fromOpaque(userData).release()
+      return
+    }
     if !context.pendingToolCalls.isEmpty {
       if context.toolCallCount >= recurringToolCallLimit {
         context.continuation.finish(

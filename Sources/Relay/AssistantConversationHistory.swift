@@ -6,11 +6,15 @@ import RelayJournal
 /// This draft is ignored and requires real Store integration qualification before promotion.
 @MainActor final class AssistantConversationHistory {
     struct Run: Sendable {
-        let taskID = UUID()
-        let attemptID = UUID()
+        let taskID: UUID
+        let attemptID: UUID
         let relation: JournalRunRelation
         init(logicalTaskID: UUID, predecessor: Run? = nil, cause: JournalRunCause) throws {
+            taskID = UUID(); attemptID = UUID()
             relation = try JournalRunRelation(logicalTaskID: logicalTaskID, predecessorRunID: predecessor?.taskID, cause: cause)
+        }
+        fileprivate init(taskID: UUID, attemptID: UUID, relation: JournalRunRelation) {
+            self.taskID = taskID; self.attemptID = attemptID; self.relation = relation
         }
     }
     enum UserMessageReceiptFailure: Error, Equatable { case invalidBinding, unavailable }
@@ -210,7 +214,12 @@ import RelayJournal
                   receipt.providerID == intent.toolCallID.bytes, receipt.callDigest == intent.callDigest,
                   record.scope == expectedScope, record.event.taskID == run.taskID, record.event.attemptID == run.attemptID,
                   case let .result(outcome) = record.event.payload,
-                  (receipt.reportedVerified ? outcome.kind == .returnedVerified : outcome.kind == .returnedUnverified),
+                  // Reviewed remote calls are deliberately persisted as
+                  // returnedUnverified even when this process retains a sealed
+                  // independent readback receipt. The row proves settlement;
+                  // only the actual live producer proves the current readback.
+                  (receipt.toolName == MainAgentMCPTools.catalogName && receipt.reportedVerified
+                    ? outcome.kind == .returnedVerified : outcome.kind == .returnedUnverified),
                   outcome.invocationID == intent.invocationID, outcome.callDigest == intent.callDigest,
                   record.sequence > 0, issuer.mcpTaskEpoch == epoch, issuer.opened?.scope == expectedScope else { return nil }
             self.issuer = issuer; self.epoch = epoch; self.receipt = receipt; scope = record.scope; sequence = record.sequence
@@ -461,6 +470,42 @@ import RelayJournal
             }
         }
         return Restored(messages: messages, activity: Array(activity.suffix(400)), interrupted: value.interrupted || latestOutcome == .interrupted, latestOutcome: latestOutcome, messageRunIDs: messageRunIDs)
+    }
+
+    /// Recover only journal-owned predecessor identity after an explicit request
+    /// to continue scheduling. It carries no source/read/action authority.
+    /// The original goal must match an actual plain user record, and steering
+    /// invalidates an earlier plan even if its archive deletion was interrupted.
+    func recoverSchedulingPredecessor(_ entry: MultiAgentCheckpointArchive.Entry, threadRunIDs: Set<UUID>? = nil) async throws -> Run {
+        let opened = try await load()
+        let starts = opened.records.compactMap { record -> (JournalRecord, JournalRunRelation)? in
+            guard case .started(_, let relation?) = record.event.payload,
+                  relation.logicalTaskID == entry.snapshot.logicalTaskID else { return nil }
+            return (record, relation)
+        }
+        guard starts.contains(where: { $0.0.event.taskID == entry.runID }),
+              !starts.contains(where: { $0.1.cause == .steering }),
+              let original = starts.first(where: { $0.1.cause == .newRequest }),
+              let latest = starts.last else { throw MultiAgentStepCheckpoint.Failure.invalidPlan }
+        if let threadRunIDs {
+            guard threadRunIDs.contains(entry.runID), !opened.records.contains(where: { record in
+                guard record.sequence > original.0.sequence, threadRunIDs.contains(record.event.taskID),
+                      case .started(_, let relation?) = record.event.payload else { return false }
+                return relation.cause == .newRequest && relation.logicalTaskID != entry.snapshot.logicalTaskID
+            }) else { throw MultiAgentStepCheckpoint.Failure.invalidPlan }
+        }
+        let users = opened.records.filter { record in
+            guard record.event.taskID == original.0.event.taskID,
+                  case .user = record.event.payload else { return false }
+            return true
+        }
+        guard users.count == 1, case .user(let user) = users[0].event.payload,
+              user.automaticallyEligibleForInference, user.reply == nil,
+              Data(user.text.utf8) == Data(entry.goal.utf8) else { throw MultiAgentStepCheckpoint.Failure.changedGoal }
+        guard let attemptID = latest.0.event.attemptID else {
+            throw MultiAgentStepCheckpoint.Failure.invalidPlan
+        }
+        return Run(taskID: latest.0.event.taskID, attemptID: attemptID, relation: latest.1)
     }
     private static var nowMilliseconds: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
     static func messageID(_ id: JournalOpaqueID) -> UUID {
@@ -744,7 +789,7 @@ import RelayJournal
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys,.withoutEscapingSlashes]
         let encoded = try encoder.encode(call); guard encoded.count <= 128 * 1024 else { throw JournalError.tooLarge }
         let intent = try JournalIntent(proposalID: proposalID, producerEpoch: opened.journal.producerEpoch, toolCallID: JournalOpaqueID(call.id), toolName: call.name,
-            callDigest: Data(SHA256.hash(data: encoded)), effect: (call.name == "read_calendar" || call.name == MainAgentMCPTools.catalogName) ? .readOnly : call.name == MainAgentMCPTools.readName ? .unknown : journalEffect)
+            callDigest: Data(SHA256.hash(data: encoded)), effect: (call.name == "read_calendar" || call.name == MainAgentMCPTools.catalogName) ? .readOnly : MainAgentMCPTools.reviewedNames.contains(call.name) ? .unknown : journalEffect)
         let event = JournalEvent(id: try JournalOpaqueID(UUID().uuidString), taskID: run.taskID, attemptID: run.attemptID, createdAtMilliseconds: Self.nowMilliseconds, payload: .intent(intent))
         let checkpoint = checkpoints[run.taskID] ?? JournalDispatchCheckpoint(journal: opened.journal)
         checkpoints[run.taskID] = checkpoint
@@ -764,7 +809,7 @@ import RelayJournal
             observedOutput = observed
             // Remote calls remain unknown effects. Never persist a claimed output
             // link or private source body through a custom/forged result.
-            if call.name == MainAgentMCPTools.readName {
+            if MainAgentMCPTools.reviewedNames.contains(call.name) {
                 return JournalToolOutcome(intent: intent, kind: .returnedUnverified)
             }
             if call.name == "read_calendar" || call.name == MainAgentMCPTools.catalogName {

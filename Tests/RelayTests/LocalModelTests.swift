@@ -17,17 +17,18 @@ struct LocalModelTests {
         #expect(throws: (any Error).self) { try NativeLocalModelRuntime.engineConfiguration(url: model, backend: "hosted", cache: cache) }
     }
 
-    @Test func experimentalFlagsAndSamplerTopKMatchHighConfidenceLocalEngine() {
+    @Test func experimentalFlagsAndSamplerTopKMatchHighConfidenceLocalEngine() async throws {
         #expect(LocalModelClient.defaultSamplerTopK == 64)
-        NativeLocalModelRuntime.configureExperimentalFlags(backend: "gpu", enableSpeculativeDecoding: true)
-        #expect(LiteRTLM.ExperimentalFlags.gpuEnableMetalResidencySet == true)
-        #expect(LiteRTLM.ExperimentalFlags.filterChannelContentFromKvCache == true)
-        #expect(LiteRTLM.ExperimentalFlags.visualTokenBudget == 560)
-        #expect(LiteRTLM.ExperimentalFlags.enableSpeculativeDecoding == true)
-
-        NativeLocalModelRuntime.configureExperimentalFlags(backend: "cpu", enableSpeculativeDecoding: false)
-        #expect(LiteRTLM.ExperimentalFlags.gpuEnableMetalResidencySet == false)
-        #expect(LiteRTLM.ExperimentalFlags.enableSpeculativeDecoding == false)
+        try await NativeLocalModelRuntime.withConfiguration(backend: "gpu", enableSpeculativeDecoding: true) {
+            #expect(LiteRTLM.ExperimentalFlags.gpuEnableMetalResidencySet == true)
+            #expect(LiteRTLM.ExperimentalFlags.filterChannelContentFromKvCache == true)
+            #expect(LiteRTLM.ExperimentalFlags.visualTokenBudget == 560)
+            #expect(LiteRTLM.ExperimentalFlags.enableSpeculativeDecoding == true)
+        }
+        try await NativeLocalModelRuntime.withConfiguration(backend: "cpu", enableSpeculativeDecoding: false) {
+            #expect(LiteRTLM.ExperimentalFlags.gpuEnableMetalResidencySet == false)
+            #expect(LiteRTLM.ExperimentalFlags.enableSpeculativeDecoding == false)
+        }
     }
     @Test(arguments: ["", "https://example.com/gemma.litertlm", "relative/gemma.litertlm", "/tmp/gemma.gguf"])
     func rejectsNonlocalOrWrongModelPackages(path: String) {
@@ -113,7 +114,7 @@ struct LocalModelTests {
 
     @Test func nativeSchemasMatchExecutorNamesFieldsAndRequiredArguments() throws {
         let calendarDefinitions = CalendarWriteWorkflowTools.definitions
-        let definitions = MacTools.definitions + calendarDefinitions + ConversationHistoryQueryTools.definitions + MainAgentMCPTools.definitions + [MainAgentTextCorrectionTool.definition, MainAgentSummaryTool.definition]
+        let definitions = MacTools.definitions + calendarDefinitions + ConversationHistoryQueryTools.definitions + MainAgentMCPTools.definitions + CuratedMCPNotionActions.definitions + TaskToolSelection.definitions + [MainAgentTextCorrectionTool.definition, MainAgentSummaryTool.definition]
             + [SidekickWindowText.definition, NativeWindowReadTool.definition] + [NativeWindowControlTools.outerDefinition] + NativeWindowControlTools.visualDefinitions
         #expect(Set(definitions.map(\.name) + ["capability_probe"]) == LiteRTLM.RelayNativeTools.supportedNames)
         let manager = LiteRTLM.ToolManager(tools: try LiteRTLM.RelayNativeTools.makeTools(named: definitions.map(\.name)))
@@ -121,7 +122,7 @@ struct LocalModelTests {
         guard case .array(let native) = json else { Issue.record("Invalid native tool schema list"); return }
         #expect(native.count == definitions.count)
         let commonNames = Set((MacTools.definitions + calendarDefinitions).map(\.name)).union(ConversationHistoryQueryTools.names)
-            .union([MainAgentTextCorrectionTool.name, MainAgentSummaryTool.name]).union(MainAgentMCPTools.names)
+            .union([MainAgentTextCorrectionTool.name, MainAgentSummaryTool.name]).union(MainAgentMCPTools.names).union(TaskToolSelection.names)
         for definition in definitions {
             let function = try #require(native.compactMap { $0.object?["function"]?.object }.first { $0["name"]?.string == definition.name })
             if ["observe_app", "set_value"].contains(definition.name) {

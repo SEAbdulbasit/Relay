@@ -6,8 +6,25 @@ struct SemanticSearchView: View {
     var body: some View {
         DisclosureGroup("Search by meaning · optional") {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Find related passages even when the wording differs. Preparing asks macOS for local language support; macOS manages its assets and may need internet during preparation. No source text is supplied in that step.")
+                Text("Find related passages even when the wording differs. Choose Apple language support or an embedding model running on this Mac. Preparation checks synthetic text only.")
                     .font(.relayCaption).lineSpacing(4)
+                Picker("Search model", selection: $search.provider) {
+                    Text("Apple language support").tag(KnowledgeSearchCoordinator.Provider.apple)
+                    Text("Local embedding server").tag(KnowledgeSearchCoordinator.Provider.localServer)
+                }.font(.relayCallout).disabled(search.state == .preparing || search.state == .ready)
+                if search.provider == .localServer {
+                    TextField("Local server address", text: $search.embeddingEndpoint)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(search.state == .preparing || search.state == .ready)
+                    TextField("Embedding model identifier", text: $search.embeddingModel)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(search.state == .preparing || search.state == .ready)
+                    Text("Start an embedding model in LM Studio or a compatible local server. Relay accepts only a literal 127.0.0.1 or [::1] HTTP address with /v1. Current selected passages are sent to that local server during searches. Check that your server runs the model locally.")
+                        .font(.relayCaption).lineSpacing(4)
+                } else {
+                    Text("macOS manages its language assets and may need internet during preparation. No source text is supplied in that step.")
+                        .font(.relayCaption).lineSpacing(4)
+                }
                 Picker("Language to check", selection: $search.language) {
                     Text("English").tag("en")
                     Text("Arabic").tag("ar")
@@ -28,7 +45,7 @@ struct SemanticSearchView: View {
                     Button("Use keyword search only") { search.turnOff() }.disabled(search.state == .off)
                 }.buttonStyle(RelaySecondaryButtonStyle())
                 Text(search.status).font(.relayCaption).textSelection(.enabled)
-                Text("Availability depends on this Mac and language. Searches use only the prepared model and current selected sources; no hosted search model is used. Passage limits apply. Results are candidates to review, not proof of a fact. This option starts off after relaunch.")
+                Text("Searches use the prepared model and current selected sources, with keyword matches retained. Up to four passages per source are selected across the text, including later query matches. Passage limits apply. Results are candidates to review, not proof of a fact. This option starts off after relaunch.")
                     .font(.relayCaption).lineSpacing(4)
             }.padding(.top, 12)
         }

@@ -1,12 +1,12 @@
 import CryptoKit
 import Foundation
 
-/// App-owned same-process scheduling state. It retains no observations, tool
+/// App-owned scheduling state. Durable snapshots retain no observations, tool
 /// calls/results, accepted proposals, action closures, or old source validators.
 /// A completed cursor is not proof that the user's goal is currently satisfied.
 @MainActor final class MultiAgentStepCheckpoint {
     enum Failure: LocalizedError, Equatable {
-        case wrongTask, changedGoal, changedContext, staleRun, historicalPlannerContext, planBudget, invalidPlan, declined
+        case wrongTask, changedGoal, changedContext, staleRun, historicalPlannerContext, planBudget, invalidPlan, declined, durability
         var errorDescription: String? {
             switch self {
             case .wrongTask, .staleRun: "This plan belongs to another task or an earlier run. No previous action was repeated."
@@ -16,6 +16,7 @@ import Foundation
             case .planBudget: "The entire original plan does not fit the bounded continuation cache. No partial plan or previous action will be replayed."
             case .invalidPlan: "The original plan cannot be restored safely. Inspect earlier effects before starting a fresh task."
             case .declined: "This step was explicitly declined. Continue cannot reoffer or dispatch its earlier action."
+            case .durability: "The step checkpoint could not be saved. No further action can start until its storage is repaired."
             }
         }
     }
@@ -27,6 +28,21 @@ import Foundation
     struct ProgressEntry {
         let token: UUID
         let attempts: Int
+    }
+    nonisolated struct Snapshot: Codable, Sendable {
+        var version = 1
+        let logicalTaskID: UUID
+        let configurationDigest: Data
+        let goalDigest: Data
+        let goalBytes: Int
+        let entries: [SavedEntry]
+        let cursor: Int
+        let stage: String
+        nonisolated struct SavedEntry: Codable, Sendable {
+            let token: UUID
+            let step: PlanStep
+            let attempts: Int
+        }
     }
     struct Lease {
         fileprivate let owner: UUID
@@ -70,7 +86,7 @@ import Foundation
                 || context.configurationBytes > MultiAgentStepCheckpoint.maximumRetainedPlanBytes - 512 - min(goalBytes, MultiAgentStepCheckpoint.maximumRetainedPlanBytes - 512)
         }
     }
-    private enum Stage: Equatable { case ready, readOnlyStarted, executorStarted, possiblyDispatched, reconciling, declinedBeforeDispatch, declinedAfterPossibleDispatch }
+    private enum Stage: String, Equatable { case ready, readOnlyStarted, executorStarted, possiblyDispatched, reconciling, declinedBeforeDispatch, declinedAfterPossibleDispatch }
     private struct Record {
         let binding: Binding
         let entries: [Entry]
@@ -90,12 +106,85 @@ import Foundation
     private var state = State.unstarted
     private var activeRun: UUID?
     private var invalidation: Failure?
+    private var persistenceFailed = false
+    private var pendingPersistence: Record?
+    /// Synchronous write-ahead persistence. No action may pass willDispatch until
+    /// the caller has durably saved this scheduling metadata.
+    var persistSnapshot: ((Snapshot?) throws -> Void)?
 
     init(logicalTaskID: UUID) { self.logicalTaskID = logicalTaskID }
 
-    func invalidateForSteering() { invalidation = .changedGoal; activeRun = nil }
+    /// Fresh scope/config validators come from the current invocation. Neither
+    /// grants nor prior run/source closures can be reconstructed from a file.
+    convenience init(restoring snapshot: Snapshot, goal: String, context: MultiAgentContinuation.Context) throws {
+        self.init(logicalTaskID: context.logicalTaskID)
+        let binding = try Binding(context: context, goal: goal)
+        guard snapshot.version == 1, snapshot.logicalTaskID == context.logicalTaskID,
+              snapshot.configurationDigest == binding.context.configurationDigest,
+              snapshot.goalBytes == binding.goalBytes, snapshot.goalDigest == binding.goalDigest,
+              !snapshot.entries.isEmpty, snapshot.cursor >= 0, snapshot.cursor <= snapshot.entries.count,
+              Set(snapshot.entries.map(\.token)).count == snapshot.entries.count,
+              snapshot.entries.allSatisfy({ $0.attempts >= 0 && $0.attempts < Int.max && !$0.step.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              let originalStage = Stage(rawValue: snapshot.stage),
+              try JSONEncoder().encode(snapshot).count <= Self.maximumRetainedPlanBytes else { throw Failure.invalidPlan }
+        var cursor = snapshot.cursor
+        let declined = originalStage == .declinedBeforeDispatch || originalStage == .declinedAfterPossibleDispatch
+        let stage: Stage
+        if declined {
+            stage = originalStage
+        } else if originalStage == .ready, cursor > 0, cursor < snapshot.entries.count {
+            // Recheck the last settled effect, then continue only the original
+            // unstarted remainder. Earlier Executor requests never reappear.
+            cursor -= 1; stage = .reconciling
+        } else if originalStage == .ready, cursor == 0 {
+            stage = .ready // No original step ever entered.
+        } else {
+            // A crash has weaker boundary information than same-process Stop.
+            // Even executorStarted is read-only reconciliation after restore.
+            stage = .reconciling
+        }
+        state = .cached(Record(binding: binding,
+            entries: snapshot.entries.map { Entry(token: $0.token, step: PlanStep(id: $0.step.id, role: $0.step.role, title: $0.step.title)) },
+            attempts: snapshot.entries.map(\.attempts), cursor: cursor, stage: stage))
+    }
+
+    func invalidateForSteering() {
+        invalidation = .changedGoal; activeRun = nil
+        do { try persistSnapshot?(nil) } catch { persistenceFailed = true }
+    }
+
+    private func snapshot(_ record: Record) -> Snapshot {
+        Snapshot(logicalTaskID: logicalTaskID, configurationDigest: record.binding.context.configurationDigest,
+            goalDigest: record.binding.goalDigest, goalBytes: record.binding.goalBytes,
+            entries: record.entries.enumerated().map { Snapshot.SavedEntry(token: $0.element.token, step: $0.element.step, attempts: record.attempts[$0.offset]) },
+            cursor: record.cursor, stage: record.stage.rawValue)
+    }
+
+    func durableSnapshot() throws -> Snapshot? {
+        guard !persistenceFailed else { throw Failure.durability }
+        guard invalidation == nil, case .cached(let record) = state else { return nil }
+        return snapshot(record)
+    }
+
+    private func save(_ record: Record) throws {
+        do { try persistSnapshot?(snapshot(record)); persistenceFailed = false; pendingPersistence = nil }
+        catch { persistenceFailed = true; pendingPersistence = record; throw error }
+    }
+
+    /// Storage-only repair. No action, old approval or model invocation runs.
+    func retrySnapshotSave() throws {
+        guard persistenceFailed else { return }
+        if let pendingPersistence {
+            try save(pendingPersistence)
+            state = .cached(pendingPersistence)
+        } else {
+            try persistSnapshot?(nil)
+            persistenceFailed = false
+        }
+    }
 
     func begin(goal: String, context: MultiAgentContinuation.Context) throws -> Lease {
+        guard !persistenceFailed else { throw Failure.durability }
         if let invalidation { throw invalidation }
         guard context.logicalTaskID == logicalTaskID else { throw Failure.wrongTask }
         let run = UUID()
@@ -146,7 +235,12 @@ import Foundation
         let (total, totalOverflow) = goalCost.addingReportingOverflow(binding.context.configurationBytes)
         guard !multiplyOverflow, !addOverflow, !goalOverflow, !totalOverflow,
               total <= Self.maximumRetainedPlanBytes - 512 else { state = .unavailable(binding, .planBudget); return }
-        state = .cached(Record(binding: binding, entries: original.map { Entry(token: UUID(), step: $0) }, attempts: Array(repeating: 0, count: original.count)))
+        let record = Record(binding: binding, entries: original.map { Entry(token: UUID(), step: $0) }, attempts: Array(repeating: 0, count: original.count))
+        guard try JSONEncoder().encode(snapshot(record)).count <= Self.maximumRetainedPlanBytes else {
+            state = .unavailable(binding, .planBudget); return
+        }
+        try save(record)
+        state = .cached(record)
     }
 
     /// Presentation-only identity/counters. A cursor is not renewed outcome proof.
@@ -193,6 +287,7 @@ import Foundation
         }
     }
     func validate(_ lease: Lease) throws {
+        guard !persistenceFailed else { throw Failure.durability }
         if let invalidation { throw invalidation }
         guard lease.owner == owner, lease.run == activeRun else { throw Failure.staleRun }
     }
@@ -204,6 +299,7 @@ import Foundation
             throw Failure.invalidPlan
         }
         try body(&record)
+        try save(record)
         state = .cached(record)
     }
 }
